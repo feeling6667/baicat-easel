@@ -83,7 +83,12 @@ async def _apply_model(rpc, session_id: str, info: dict, model: str) -> None:
 
 
 class ACPAdapter:
-    descriptor = Descriptor("acp", "通用 ACP", "ACP v1", "配置本机 ACP CLI，详见 docs/agent-harnesses.md")
+    descriptor = Descriptor(
+        "acp",
+        "AGY（反重力）",
+        "AGY / ACP v1",
+        "安装 Antigravity CLI（agy）后运行 agy acp --login 登录账号即可使用，无需手动配置 acp.json",
+    )
 
     async def run(self, request: RunRequest, emit, ask, bind):
         session_id = request.native_id

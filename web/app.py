@@ -2592,6 +2592,24 @@ async def api_codex_probe(req: CodexProbeRequest):
         _CODEX_PROBE_RUNNING = False
 
 
+@app.get("/api/settings/harness/agy/status")
+async def api_agy_status():
+    from easel.harnesses.agy_acp import agy_status
+    env = {**os.environ, **_proxy_env()}
+    return await asyncio.to_thread(agy_status, env)
+
+
+@app.post("/api/settings/harness/agy/login")
+async def api_agy_login():
+    from easel.harnesses.agy_acp import launch_agy_login
+    try:
+        return await asyncio.to_thread(launch_agy_login)
+    except RuntimeError as error:
+        raise HTTPException(409, str(error)) from error
+    except OSError as error:
+        raise HTTPException(500, f"无法启动 AGY 登录窗口：{error}") from error
+
+
 @app.post("/api/settings/chat/transport")
 async def api_chat_transport_save(req: ChatTransportRequest):
     if req.transport not in ("api", "openclaw"):

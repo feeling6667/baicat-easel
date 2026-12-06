@@ -91,6 +91,36 @@ export function fetchCodexStatus(): Promise<CodexStatus> {
   return request('/api/settings/harness/codex/status');
 }
 
+export interface AgyQuotaItem {
+  group: string;
+  window: string;
+  remaining: string;
+  resetsAt?: string;
+}
+
+export interface AgyStatus {
+  installed: boolean;
+  state: 'authenticated' | 'unauthenticated' | 'not_installed' | 'unknown';
+  path: string;
+  quotas: AgyQuotaItem[];
+  message: string;
+}
+
+export interface AgyLoginResult {
+  ok: boolean;
+  launched: boolean;
+  command: string;
+  message: string;
+}
+
+export function fetchAgyStatus(): Promise<AgyStatus> {
+  return request('/api/settings/harness/agy/status');
+}
+
+export function startAgyLogin(): Promise<AgyLoginResult> {
+  return request('/api/settings/harness/agy/login', { method: 'POST' });
+}
+
 export interface CodexLoginState {
   id?: string;
   state: 'idle' | 'starting' | 'pending' | 'success' | 'failed' | 'expired' | 'cancelled' | 'logging_out' | 'logged_out' | 'unknown';

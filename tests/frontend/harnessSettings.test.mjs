@@ -67,6 +67,7 @@ function setup({ runtime = 'openclaw', locked = false, installed = true, saveErr
     },
     SettingsSelect: 'settings-select',
     CodexConnection: 'codex-connection',
+    AgyConnection: 'agy-connection',
     useState: initial => {
       const index = cursor++;
       if (!(index in state)) state[index] = initial;

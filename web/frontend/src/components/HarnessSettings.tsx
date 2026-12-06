@@ -3,6 +3,7 @@ import { fetchHarnessModels, fetchHarnessSettings, saveHarnessSettings } from '.
 import type { HarnessModel, HarnessSettingsResponse } from '../lib/api';
 import SettingsSelect from './SettingsSelect';
 import CodexConnection from './CodexConnection';
+import AgyConnection from './AgyConnection';
 
 export default function HarnessSettings({ onChange, onSelect, previewRequest, onPreviewHandled }: {
   onChange: (runtime: string) => void;
@@ -189,12 +190,20 @@ export default function HarnessSettings({ onChange, onSelect, previewRequest, on
               <input id="harness-model" className="mock" value={model} disabled={busy || settings?.locked} maxLength={240}
               onChange={(event) => { setModel(event.target.value); setEffort(''); }}
               placeholder={runtime === 'codex' ? '留空使用 Codex 原生配置'
+                : runtime === 'acp' ? '留空使用 AGY 原生默认模型'
                 : runtime === 'hermes' ? '留空使用 Hermes 原生配置' : 'provider/model；留空使用原生配置'} />
               <p className="desc">可从原生 CLI 列表选择，也可手动填写；留空沿用原生默认模型，不修改其它底座的供应商配置。
                 模型是否可用仍取决于当前账号、供应商和原生 CLI 支持。</p>
               {modelNote && <p className="desc" role="status">{modelNote}</p>}
             </div>
           </div>
+          {runtime === 'acp' && (
+            <AgyConnection
+              installed={Boolean(selected?.installed)}
+              disabled={busy || settingsLoading}
+              onRefreshModels={() => void pullModels()}
+            />
+          )}
           {runtime === 'codex' && (
             <>
             <div className="settings-field">
@@ -242,12 +251,14 @@ export default function HarnessSettings({ onChange, onSelect, previewRequest, on
             </>
           )}
           <p className="desc">认证由原生 CLI 管理，Easel 不迁移密钥。未自动批准的额外权限需在对话中确认；
-            OpenCode / 通用 ACP 使用其原生权限策略，不是 Codex 沙箱。</p>
+            OpenCode / AGY（ACP）使用其原生权限策略，不是 Codex 沙箱。</p>
           {!selected?.installed && <p className="desc"><code>{selected?.install_hint}</code></p>}
           {runtime === 'hermes' && <p className="desc">Easel 固定使用 Hermes 的独立 easel profile；认证仍由 Hermes 管理。请先创建并配置该 profile，再把 Easel 技能同步到它的 HERMES_HOME。</p>}
           <p className="desc">{runtime === 'codex'
             ? '登录后可点击「测试连接」确认模型可用，再保存底座并新建对话。'
-            : '“已安装”仅表示找到 CLI，不代表模型已登录；保存后请发送消息验证。'}</p>
+            : runtime === 'acp'
+              ? '内置 AGY 桥接已随工作台打包，迁移到新电脑只需安装 agy 并登录账号；“已安装”仅表示找到 CLI，不代表模型已登录，保存底座后请验证。'
+              : '“已安装”仅表示找到 CLI，不代表模型已登录；保存后请发送消息验证。'}</p>
         </>
       )}
       {settings?.locked && <p className="desc">启动环境 EASEL_AGENT_RUNTIME 已固定底座，请修改启动环境后重启。</p>}

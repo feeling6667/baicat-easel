@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import sys
 from pathlib import Path
 
 from .base import HarnessError
@@ -66,18 +67,48 @@ def base_command(name: str) -> list[str]:
     raise HarnessError(f"{name} 的 Windows npm 启动入口不存在，请重新安装 CLI")
 
 
+def agy_acp_command() -> tuple[str, ...]:
+    """Return the built-in zero-config Python AGY ACP bridge when `agy` is installed."""
+    from .agy_acp import find_agy
+
+    if not find_agy():
+        raise HarnessError("未检测到 AGY（Antigravity CLI），请先安装 agy 并登录账号")
+    bridge = Path(__file__).resolve().parent / "agy_acp.py"
+    if not bridge.is_file():
+        raise HarnessError("内置 AGY ACP 桥接脚本缺失，请检查 Easel 安装目录")
+    return (sys.executable, "-u", str(bridge))
+
+
 def acp_command(cwd: Path) -> tuple[str, ...]:
     from .store import read_json
-    config = read_json(cwd / "outputs" / "_harness" / "acp.json")
-    command = config.get("command")
-    if not isinstance(command, list) or not command or len(command) > 32:
-        raise HarnessError("通用 ACP 尚未配置，请在 outputs/_harness/acp.json 设置 command 参数数组")
-    if any(not isinstance(part, str) or not part or "\0" in part or "\n" in part for part in command):
-        raise HarnessError("ACP command 必须是无控制字符的参数数组")
-    executable = shutil.which(command[0])
-    if not executable or Path(executable).suffix.lower() in (".bat", ".cmd"):
-        raise HarnessError("ACP command 必须使用可执行程序，Windows 请使用 node + 脚本而非 .cmd")
-    return (executable, *command[1:])
+
+    config_path = cwd / "outputs" / "_harness" / "acp.json"
+    if config_path.is_file():
+        config = read_json(config_path)
+        command = config.get("command")
+        if not isinstance(command, list) or not command or len(command) > 32:
+            raise HarnessError("通用 ACP 配置无效，outputs/_harness/acp.json 的 command 必须是非空参数数组")
+        if any(not isinstance(part, str) or not part or "\0" in part or "\n" in part for part in command):
+            raise HarnessError("ACP command 必须是无控制字符的参数数组")
+        executable = shutil.which(command[0])
+        if executable and Path(executable).suffix.lower() in (".bat", ".cmd"):
+            raise HarnessError("ACP command 必须使用可执行程序，Windows 请使用 node + 脚本而非 .cmd")
+        if executable:
+            # If a secondary argument is an absolute path copied from another PC and missing here,
+            # ignore the stale machine-specific override and fall back to the built-in AGY bridge.
+            stale_script = len(command) >= 2 and Path(command[1]).is_absolute() and not Path(command[1]).exists()
+            if not stale_script:
+                return (executable, *command[1:])
+        # Stale acp.json from another machine: fall back automatically if local AGY is available.
+        try:
+            return agy_acp_command()
+        except HarnessError:
+            raise HarnessError(
+                "ACP command 指向的程序在当前电脑不存在，且未检测到本机 AGY CLI；"
+                "请安装 agy 并登录账号，或更新 outputs/_harness/acp.json"
+            ) from None
+
+    return agy_acp_command()
 
 
 def hermes_command(*, profile: str | None = None) -> tuple[str, ...]:
