@@ -6,12 +6,23 @@
 
 $ErrorActionPreference = 'Continue'
 
-$EaselDir  = 'C:\Users\Administrator\WorkBuddy AI\2026-09-17-16-10-42\Easel'
-$NodeDir   = 'C:\Users\Administrator\.easel-tools\node24'
-$FFmpegDir = 'C:\Users\Administrator\.easel-tools\ffmpeg\bin'
+$EaselDir  = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$ToolsDir  = Join-Path $env:USERPROFILE '.easel-tools'
+$NodeDir   = Join-Path $ToolsDir 'node24'
+$FFmpegDir = Join-Path $ToolsDir 'ffmpeg\bin'
 $EaselExe  = Join-Path $EaselDir '.venv\Scripts\easel.exe'
+if (-not (Test-Path $EaselExe)) {
+  $cmdEasel = Get-Command easel -ErrorAction SilentlyContinue
+  if ($cmdEasel) { $EaselExe = $cmdEasel.Source }
+}
 
-$env:PATH = "$NodeDir;$FFmpegDir;$env:PATH"
+$sep = [IO.Path]::PathSeparator
+$extraPath = @()
+if (Test-Path $NodeDir)   { $extraPath += $NodeDir }
+if (Test-Path $FFmpegDir) { $extraPath += $FFmpegDir }
+if ($extraPath.Count -gt 0) {
+  $env:PATH = ($extraPath -join $sep) + $sep + $env:PATH
+}
 
 # 1) stop gateway through easel itself
 if (Test-Path $EaselExe) {

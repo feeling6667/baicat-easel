@@ -2,7 +2,7 @@
 #  Easel workbench - one-click START
 #  Triggered by the desktop shortcut "Easel 工作台"
 #  Starts gateway (18789) + web workbench (7860), then opens browser.
-#  Log: C:\Users\Administrator\.easel-tools\easel-start.log
+#  Log: <user>/.easel-tools/easel-start.log (or <EaselDir>/outputs/easel-start.log)
 #
 #  【2026-10-30 补丁】先问底座再决定要不要 gateway。
 #  本机跑 acp（反重力/AGY）时 `easel gateway start` 会直接退出，18789 永不监听，
@@ -24,9 +24,17 @@
 
 $ErrorActionPreference = 'Continue'
 
-$LOG = 'C:\Users\Administrator\.easel-tools\easel-start.log'
+$EaselDir = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$ToolsDir = Join-Path $env:USERPROFILE '.easel-tools'
+$LogDir   = if (Test-Path $ToolsDir) { $ToolsDir } else { Join-Path $EaselDir 'outputs' }
+if (-not (Test-Path $LogDir)) {
+  try { New-Item -ItemType Directory -Path $LogDir -Force | Out-Null } catch { }
+}
+$LOG = Join-Path $LogDir 'easel-start.log'
 function Log([string]$m) {
-  "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')  $m" | Out-File -FilePath $LOG -Encoding utf8 -Append
+  try {
+    "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')  $m" | Out-File -FilePath $LOG -Encoding utf8 -Append
+  } catch { }
 }
 
 $Problems = New-Object 'System.Collections.Generic.List[string]'
@@ -35,11 +43,18 @@ function Note([string]$m) { Log ("PROBLEM: " + $m); [void]$Problems.Add($m) }
 Log '=== script started ==='
 
 try {
-  $EaselDir  = 'C:\Users\Administrator\WorkBuddy AI\2026-09-17-16-10-42\Easel'
-  $NodeDir   = 'C:\Users\Administrator\.easel-tools\node24'
-  $FFmpegDir = 'C:\Users\Administrator\.easel-tools\ffmpeg\bin'
+  $NodeDir   = Join-Path $ToolsDir 'node24'
+  $FFmpegDir = Join-Path $ToolsDir 'ffmpeg\bin'
   $EaselExe  = Join-Path $EaselDir '.venv\Scripts\easel.exe'
+  if (-not (Test-Path $EaselExe)) {
+    $cmdEasel = Get-Command easel -ErrorAction SilentlyContinue
+    if ($cmdEasel) { $EaselExe = $cmdEasel.Source }
+  }
   $PyExe     = Join-Path $EaselDir '.venv\Scripts\python.exe'
+  if (-not (Test-Path $PyExe)) {
+    $cmdPy = Get-Command python -ErrorAction SilentlyContinue
+    if ($cmdPy) { $PyExe = $cmdPy.Source }
+  }
   # 用 localhost 而不是 127.0.0.1：浏览器把两者当成不同网站，各存一份本地记录。
   # 这台机器的历史记录存在 localhost 名下，统一用它，免得两个地址两套数据。
   $Url       = 'http://localhost:7860'
@@ -49,9 +64,14 @@ try {
   Log ("EaselExe = $EaselExe ; exists = " + (Test-Path $EaselExe))
   if (-not (Test-Path $EaselExe)) { Log 'FATAL: easel.exe not found'; throw 'easel.exe 不存在，安装可能不完整' }
 
-  # prepend our toolchain to PATH
+  # prepend portable toolchain dirs if present on this machine
   $sep = [IO.Path]::PathSeparator
-  $env:PATH = $NodeDir + $sep + $FFmpegDir + $sep + $env:PATH
+  $extraPath = @()
+  if (Test-Path $NodeDir)   { $extraPath += $NodeDir }
+  if (Test-Path $FFmpegDir) { $extraPath += $FFmpegDir }
+  if ($extraPath.Count -gt 0) {
+    $env:PATH = ($extraPath -join $sep) + $sep + $env:PATH
+  }
   Log 'PATH prepared'
 
   function Test-Listening([int]$Port) {
@@ -270,7 +290,7 @@ if ($Problems.Count -gt 0) {
     foreach ($p in $Problems) { $lines += ('  • ' + $p) }
     $text = "Easel 工作台启动时发现问题：`r`n`r`n" + ($lines -join "`r`n") +
             "`r`n`r`n服务可能已经起来了，但对话有可能不正常。`r`n" +
-            "日志：C:\Users\Administrator\.easel-tools\easel-start.log"
+            "日志：$LOG"
     [System.Windows.Forms.MessageBox]::Show($text, 'Easel 工作台', 'OK', 'Warning') | Out-Null
   } catch { }
 }

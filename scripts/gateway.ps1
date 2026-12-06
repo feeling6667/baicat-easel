@@ -138,7 +138,7 @@ if (-not $OpenClaw) { $OpenClaw = Join-Path $NodeDir 'node_modules\openclaw\open
 # 绕行：spawn-shim.cjs 把「调用方本来就不喂数据」的同步调用的 stdin 由
 #       'pipe' 改成 'ignore'（对子进程而言都是立刻 EOF，行为等价）。
 # 卸载：删掉下面 $env:NODE_OPTIONS 这一行即可，不改动任何已安装文件。
-$SpawnShim = 'C:\Users\Administrator\.easel-tools\spawn-shim.cjs'
+$SpawnShim = Join-Path $env:USERPROFILE '.easel-tools\spawn-shim.cjs'
 if (Test-Path $SpawnShim) {
     if ($env:NODE_OPTIONS) { $env:NODE_OPTIONS = "$($env:NODE_OPTIONS) --require $SpawnShim" }
     else { $env:NODE_OPTIONS = "--require $SpawnShim" }
