@@ -1,13 +1,19 @@
 import { useState, useEffect, useMemo } from 'react';
 import type { ComponentType } from 'react';
-import { fetchSkills } from '../lib/api';
-import type { SkillItem } from '../lib/api';
+import { fetchSkills, fetchSkillModules, saveSkillModules, restartGateway } from '../lib/api';
+import type { SkillItem, SkillModulesState, SkillModule } from '../lib/api';
 import SkillDrawer from './SkillDrawer';
 import { displayName } from '../lib/skillDisplayNames';
+import { planningSkillIcons } from './skillIconsPlanning';
+import { produceSkillIcons } from './skillIconsProduce';
+import { publishSkillIcons } from '../lib/skillIconsPublish';
+import { brandSkillIcons } from './skillIconsBrand';
 import {
   IconSearch, IconCompass, IconSkills, IconSend, IconChart, IconLayers,
   IconVideo, IconImage, IconMusic, IconMic, IconText, IconLayout, IconProfile, IconOutputs,
   IconCaretDown,
+  IconAlgorithmUpdates, IconCompetitorAnalysis, IconContentGap, IconPlatformDiff, IconEventCalendar,
+  IconNewsIntel, IconRssFeed, IconTrendingTopics, IconAudienceUgc,
 } from './icons';
 
 interface SkillPageProps {
@@ -56,10 +62,26 @@ function writeCollapsedLayers(keys: string[]): void {
     // 忽略写入失败：不影响本次会话内的折叠交互
   }
 }
+const specific: Record<string, IconC> = {
+    'skill-algorithm-updates': IconAlgorithmUpdates,
+    'skill-competitor-analysis': IconCompetitorAnalysis,
+    'skill-content-gap-analysis': IconContentGap,
+    'skill-cross-platform-diff': IconPlatformDiff,
+    'skill-event-calendar': IconEventCalendar,
+    'skill-news-intelligence': IconNewsIntel,
+    'skill-rss-aggregator': IconRssFeed,
+    'skill-trending-topics': IconTrendingTopics,
+    'skill-ugc-discovery': IconAudienceUgc,
+    ...planningSkillIcons,
+    ...produceSkillIcons,
+    ...publishSkillIcons,
+    ...brandSkillIcons,
+};
 
 // 按 skill 名关键词映射线性图标（无匹配退回层图标）
 function iconFor(name: string, LayerIcon: IconC): IconC {
   const n = name.toLowerCase();
+  if (Object.hasOwn(specific, n)) return specific[n];
   const map: [RegExp, IconC][] = [
     [/video|clip|reframe|highlight|beat|slideshow|intro|chapter/, IconVideo],
     [/image|img|photo|poster|infographic|comparison|meme|remove-bg|green-screen|enhance/, IconImage],
@@ -91,10 +113,103 @@ export default function SkillPage({ persona }: SkillPageProps) {
   // 用户手动折叠的分区 key（初始从 localStorage 容错读取；读不到即全部展开）
   const [collapsedLayers, setCollapsedLayers] = useState<string[]>(readCollapsedLayers);
 
+  // 模块开关：draft 是面板上正在编辑的集合，saved 是已写进配置的集合
+  const [modules, setModules] = useState<SkillModulesState | null>(null);
+  const [draft, setDraft] = useState<Set<string>>(new Set());
+  const [saving, setSaving] = useState(false);
+  const [restarting, setRestarting] = useState(false);
+  const [notice, setNotice] = useState('');
+  const [moduleError, setModuleError] = useState('');
+
   const load = () => {
     fetchSkills().then(setSkills).catch(() => setError('加载 SKILL 列表失败'));
   };
-  useEffect(load, []);
+  const loadModules = () => {
+    fetchSkillModules()
+      .then((state) => {
+        setModules(state);
+        setDraft(new Set(state.modules.filter((m) => m.enabled).map((m) => m.id)));
+      })
+      .catch(() => setModuleError('加载模块开关失败'));
+  };
+  useEffect(() => { load(); loadModules(); }, []);
+
+  const dirty = useMemo(() => {
+    if (!modules) return false;
+    const saved = modules.modules.filter((m) => m.enabled).map((m) => m.id);
+    return saved.length !== draft.size || saved.some((id) => !draft.has(id));
+  }, [modules, draft]);
+
+  const toggleModule = (id: string) => {
+    setNotice('');
+    setDraft((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id); else next.add(id);
+      return next;
+    });
+  };
+
+  const saveModules = async () => {
+    setSaving(true);
+    setModuleError('');
+    try {
+      const res = await saveSkillModules([...draft]);
+      if (!res.ok) {
+        setModuleError(res.applied?.error || '写入 OpenClaw 配置失败');
+        return;
+      }
+      setModules(res.modules);
+      setDraft(new Set(res.modules.modules.filter((m) => m.enabled).map((m) => m.id)));
+      load();
+      const needRestart = res.modules.needsGatewayRestart !== false;
+      setNotice(needRestart
+        ? `已保存，${res.disabledSkills} 个技能对 agent 关闭。点「重启网关」后新对话生效。`
+        : `已保存，${res.disabledSkills} 个技能对 agent 关闭。下一轮对话直接生效，不用重启。`);
+    } catch {
+      setModuleError('保存失败');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const doRestart = async () => {
+    setRestarting(true);
+    try {
+      const res = await restartGateway();
+      setNotice(res.ok ? '网关已重启，新对话会按新的模块开关加载。' : (res.note || '网关未就绪'));
+    } catch {
+      setNotice('重启失败，请手动运行 scripts/gateway.ps1 restart');
+    } finally {
+      setRestarting(false);
+    }
+  };
+
+  const allOn = () => {
+    if (!modules) return;
+    setNotice('');
+    setDraft(new Set(modules.modules.map((m) => m.id)));
+  };
+
+  // 按 draft 现算「还能用几个技能」：技能可跨模块，取并集，与后端保存后的算法一致
+  const draftSkillCount = useMemo(() => {
+    if (!modules) return 0;
+    const set = new Set<string>();
+    for (const m of modules.modules) if (draft.has(m.id)) m.skills.forEach((s) => set.add(s));
+    return set.size;
+  }, [modules, draft]);
+
+  // 面板分组：先按平台（保持后端顺序），再放通用模块
+  const moduleGroups = useMemo(() => {
+    if (!modules) return [] as { name: string; items: SkillModule[] }[];
+    const order: string[] = [];
+    const byName: Record<string, SkillModule[]> = {};
+    for (const m of modules.modules) {
+      const name = m.platform || '通用';
+      if (!byName[name]) { byName[name] = []; order.push(name); }
+      byName[name].push(m);
+    }
+    return order.map((name) => ({ name, items: byName[name] }));
+  }, [modules]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -106,7 +221,7 @@ export default function SkillPage({ persona }: SkillPageProps) {
   const grouped = useMemo(() => {
     const g: Record<string, SkillItem[]> = {};
     for (const s of filtered) {
-      const key = LAYER_META[s.layer] ? s.layer : 'other';
+      const key = Object.hasOwn(LAYER_META, s.layer) ? s.layer : 'other';
       (g[key] ||= []).push(s);
     }
     return g;
@@ -150,6 +265,68 @@ export default function SkillPage({ persona }: SkillPageProps) {
         </div>
       </div>
 
+      {modules && (
+        <div className="skill-modules">
+          <div className="skill-modules-head">
+            <div>
+              <div className="skill-modules-title">模块开关</div>
+              <div className="skill-modules-sub">
+                关掉的模块，agent 在提示词、slash 命令和每轮候选里都看不到。
+                当前 {draft.size}/{modules.totalModules} 个模块开，{draftSkillCount}/{modules.totalSkills} 个技能可用。
+              </div>
+            </div>
+            <div className="skill-modules-actions">
+              {dirty && (
+                <button className="btn btn-primary btn-sm" onClick={saveModules} disabled={saving}>
+                  {saving ? '保存中…' : '保存并应用'}
+                </button>
+              )}
+              <button className="btn btn-ghost btn-sm" onClick={allOn}>全部开启</button>
+            </div>
+          </div>
+
+          {notice && (
+            <div className="skill-modules-note">
+              {notice}
+              {modules.needsGatewayRestart && (
+                <button className="btn btn-ghost btn-sm" onClick={doRestart} disabled={restarting}>
+                  {restarting ? '重启中…' : '重启网关'}
+                </button>
+              )}
+            </div>
+          )}
+          {moduleError && <div className="skill-modules-note" style={{ color: 'var(--red)' }}>{moduleError}</div>}
+
+          {moduleGroups.map((group) => (
+            <div className="skill-module-group" key={group.name}>
+              <div className="skill-module-group-title">{group.name}</div>
+              <div className="skill-module-list">
+                {group.items.map((m) => {
+                  const on = draft.has(m.id);
+                  return (
+                    <div className={`skill-module-row${on ? '' : ' is-off'}`} key={m.id}>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={on}
+                        aria-label={`${m.title} 模块`}
+                        className="settings-permission-switch"
+                        onClick={() => toggleModule(m.id)}
+                        title={on ? '关掉：这条线的技能对 agent 隐藏' : '打开：这条线的技能可以被调用'}
+                      >
+                        <span className="settings-permission-switch__thumb" />
+                      </button>
+                      <span className="skill-module-name">{m.title}</span>
+                      <span className="skill-module-count">{m.count}</span>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
       {error && <div style={{ color: 'var(--red)', maxWidth: 1100, margin: '16px auto' }}>{error}</div>}
 
       <div className="skills-body">
@@ -181,14 +358,17 @@ export default function SkillPage({ persona }: SkillPageProps) {
               </button>
               <div id={gridId} className={`skill-grid sk-grid${open ? '' : ' is-collapsed'}`}>
                 {grouped[layer.key].map((s) => {
-                  const meta = LAYER_META[s.layer] || OTHER;
+                  const meta = Object.hasOwn(LAYER_META, s.layer) ? LAYER_META[s.layer] : OTHER;
                   const Icon = iconFor(s.name, meta.Icon);
                   const alert = s.needsApi && !s.apiConfigured;
                   return (
                     <div
                       key={s.name}
-                      className="card card-hover skill-card"
+                      className={`card card-hover skill-card${s.enabled === false ? ' is-disabled' : ''}`}
                       style={{ ['--layer-color' as string]: meta.color }}
+                      role="button"
+                      tabIndex={0}
+                      onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); setSelected(s.name); } }}
                       onClick={() => setSelected(s.name)}
                     >
                       {alert && <div className="skill-card-alert" title="需要配置 API key">!</div>}
@@ -197,6 +377,7 @@ export default function SkillPage({ persona }: SkillPageProps) {
                       <div className="skill-card-rawname">{s.name}</div>
                       <div className="skill-card-desc">{s.description?.trim() || LAYER_DESC[layer.key]}</div>
                       <div className="skill-card-foot">
+                        {s.enabled === false && <span className="badge">未启用</span>}
                         {s.needsApi && (s.apiConfigured
                           ? <span className="badge badge-ok">已配置</span>
                           : <span className="badge badge-warn">需 API</span>)}

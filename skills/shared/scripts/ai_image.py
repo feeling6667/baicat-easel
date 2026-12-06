@@ -197,13 +197,17 @@ def detect_mode(base_url: str, explicit_mode: str | None) -> str:
 
 
 def detect_provider(base_url: str) -> str:
-    """按 base_url 主机名识别非标准 provider。
+    """按 base_url 形态识别非标准 provider。
 
+    chat：地址以 /chat/completions 结尾的「聊天式生图」网关（如公益 1K 生图）。
+    这类网关没有 /images/* 端点，靠聊天回复里的 markdown data-URI 返回图片。
     Agnes AI 是 OpenAI 兼容的「形状」但不兼容的实例：它没有 /images/edits 与
     /images/variations，文生图 / 图生图 / 多图合成统一打 /images/generations，
     输入图放在 extra_body.image（官方文档：docs/agnes-image-21-flash）。
     未识别的 base_url 一律返回 "openai"，走原有标准分支，零影响。
     """
+    if is_chat_endpoint(base_url):
+        return "chat"
     # 已知 Agnes 域名（官方文档 api.agnes-ai.cn；apihub.agnes-ai.com 见仓库内引用）。
     AGNES_DOMAINS = ("agnes-ai.cn", "agnes-ai.com")
     host = (urllib.parse.urlsplit(base_url).hostname or "").lower()
@@ -256,6 +260,12 @@ def agnes_split_size(size: str, resolution: str) -> tuple[str, str]:
     return tier, ratio
 
 
+# 同步生图请求超时（秒）。本地 shim 排队 + 上游出图可能 4~8 分钟；
+# 原来的 180s 会在图快出来时先断开连接，shim 那边出图成功也没人接
+# （日志：「完成 1 张」紧跟着「客户端已断开, 响应丢弃」），白白烧掉额度。
+SYNC_TIMEOUT = int(os.environ.get("IMG_TIMEOUT", "600") or 600)
+
+
 def _agnes_generate(base_url: str, api_key: str, model: str, prompt: str,
                     args: argparse.Namespace, images: list[str] | None) -> dict[str, Any]:
     """Agnes 统一生成入口：文生图 / 图生图 / 变体共用 /images/generations。
@@ -279,7 +289,7 @@ def _agnes_generate(base_url: str, api_key: str, model: str, prompt: str,
           f"（size={tier} ratio={ratio}，共 {count} 张，逐张请求）...", file=sys.stderr)
     merged: list[Any] = []
     for _ in range(count):
-        result = http_post(endpoint, api_key, payload, timeout=180)
+        result = http_post(endpoint, api_key, payload, timeout=SYNC_TIMEOUT)
         data = result.get("data")
         if isinstance(data, list) and data:
             merged.extend(data)
@@ -345,6 +355,19 @@ def _auth_header(api_key: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {api_key}"}
 
 
+CHAT_PATH_RE = re.compile(r"/chat/completions/?$", re.I)
+
+
+def is_chat_endpoint(url: str) -> bool:
+    """URL 是否是聊天补全端点（…/v1/chat/completions）。"""
+    return bool(CHAT_PATH_RE.search(urllib.parse.urlsplit(url).path or ""))
+
+
+def image_api_root(base_url: str) -> str:
+    """把用户可能填的完整端点收敛成接口根：…/v1/chat/completions → …/v1。"""
+    return CHAT_PATH_RE.sub("", normalize_base_url(base_url)).rstrip("/")
+
+
 def normalize_base_url(base_url: str) -> str:
     """归一化 base URL：确保以 /v1 结尾（OpenAI 兼容端点约定）。
 
@@ -365,15 +388,137 @@ def normalize_base_url(base_url: str) -> str:
 
 
 def _api_url(base_url: str, path: str) -> str:
-    """拼端点并按需追加 ?api-version=（IMG_API_VERSION，如 Azure/xhs-maas 网关需要）。"""
-    url = f"{normalize_base_url(base_url)}/{path.lstrip('/')}"
+    """拼端点并按需追加 ?api-version=（IMG_API_VERSION，如 Azure/xhs-maas 网关需要）。
+
+    聊天式网关没有 /images/* 端点：图片生成统一打它的 /chat/completions 本体，
+    只有 /models 这类发现接口才回到接口根（…/v1/models）。
+    """
+    clean = path.lstrip("/")
+    if is_chat_endpoint(base_url):
+        if clean.startswith(("images/", "chat/")):
+            url = normalize_base_url(base_url)
+        else:
+            url = f"{image_api_root(base_url)}/{clean}"
+    else:
+        url = f"{normalize_base_url(base_url)}/{clean}"
     ver = os.environ.get("IMG_API_VERSION", "").strip()
     if ver:
         url += ("&" if "?" in url else "?") + f"api-version={ver}"
     return url
 
 
+# ── 聊天式生图网关（/chat/completions 里吐 data-URI）──────────
+# 公益网关常见形态：请求体是聊天格式，回复是流式 SSE，图片以
+# `![image_1](data:image/png;base64,...)` 夹在正文里返回；没有 /images/* 端点。
+# 这里把这种回复收敛成 OpenAI 同步格式 {"data":[{"b64_json": ...}]}，
+# 这样 save_sync_data / viral_pipeline 都不用改。
+
+_IMAGE_MD_RE = re.compile(
+    r"!\[[^\]]*\]\(\s*(data:image/(?:png|jpe?g|webp|gif);base64,([^)\s]+))\s*\)",
+    re.I,
+)
+_IMAGE_DATA_URI_RE = re.compile(
+    r"data:image/(?:png|jpe?g|webp|gif);base64,([A-Za-z0-9+/=_-]+)",
+    re.I,
+)
+
+
+def _chat_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """把 /images/generations 的 payload 翻译成聊天补全 payload（流式）。"""
+    messages = payload.get("messages")
+    if not isinstance(messages, list):
+        prompt = str(payload.get("prompt") or "").strip()
+        if not prompt:
+            fail("聊天式生图接口需要 prompt 或 messages。")
+        messages = [{"role": "user", "content": prompt}]
+    # 不传 n / size：聊天接口不认这两个参数，传了反而可能 400。
+    return {"model": payload.get("model") or "", "messages": messages, "stream": True}
+
+
+def _chat_text(raw: str) -> str:
+    """从流式 SSE 或普通 JSON 回复里取出正文文本。"""
+    text = raw.strip()
+    if text.startswith("data:") or "\ndata:" in text:
+        parts: list[str] = []
+        for line in text.splitlines():
+            line = line.strip()
+            if not line.startswith("data:"):
+                continue
+            chunk = line[5:].strip()
+            if not chunk or chunk == "[DONE]":
+                continue
+            try:
+                obj = json.loads(chunk)
+            except json.JSONDecodeError:
+                continue
+            for choice in obj.get("choices") or []:
+                delta = choice.get("delta") or choice.get("message") or {}
+                content = delta.get("content")
+                if isinstance(content, str):
+                    parts.append(content)
+        return "".join(parts)
+    try:
+        obj = json.loads(text)
+    except json.JSONDecodeError:
+        return raw
+    if not isinstance(obj, dict):
+        return raw
+    parts = []
+    for choice in obj.get("choices") or []:
+        content = (choice.get("message") or {}).get("content")
+        if isinstance(content, str):
+            parts.append(content)
+        elif isinstance(content, list):
+            parts.extend(str(it.get("text", "")) for it in content if isinstance(it, dict))
+    return "".join(parts) or raw
+
+
+def extract_chat_images(text: str) -> list[str]:
+    """从聊天正文里提取 base64 图片（去空白后可直接 b64decode）。"""
+    images = [re.sub(r"\s+", "", m.group(2)) for m in _IMAGE_MD_RE.finditer(text)]
+    if images:
+        return images
+    return [re.sub(r"\s+", "", m.group(1)) for m in _IMAGE_DATA_URI_RE.finditer(text)]
+
+
+def _chat_image_post(url: str, api_key: str, payload: dict[str, Any],
+                     timeout: int) -> dict[str, Any]:
+    chat = _chat_payload(payload)
+    print(f"[chat] 提交生图请求到 {url}（聊天接口，出图通常要 40–90 秒）...",
+          file=sys.stderr)
+    body = json.dumps(chat).encode("utf-8")
+    request = urllib.request.Request(
+        url, data=body,
+        headers={**_auth_header(api_key),
+                 "Content-Type": "application/json", "User-Agent": UA,
+                 "Accept": "text/event-stream"},
+        method="POST",
+    )
+    try:
+        with _open(request, timeout) as response:
+            raw = response.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        fail(f"聊天生图接口返回 HTTP {exc.code}：{detail[:500]}")
+        return {}
+    except urllib.error.URLError as exc:
+        fail(f"无法连接聊天生图接口：{exc.reason}")
+        return {}
+    except (http.client.RemoteDisconnected, TimeoutError):
+        fail("聊天生图接口连接失败或超时（出图通常 40–90 秒，请把超时设到 120 秒以上）。")
+        return {}
+    text = _chat_text(raw)
+    images = extract_chat_images(text)
+    if not images:
+        snippet = re.sub(r"\s+", " ", text)[:200]
+        fail("聊天生图接口没有返回图片（模型回了文字，可能没把指令当成生图）。"
+             f"回复开头：{snippet or raw[:200]}")
+    return {"object": "chat.image", "data": [{"b64_json": b64} for b64 in images]}
+
+
 def http_post(url: str, api_key: str, payload: dict[str, Any], timeout: int = 120) -> dict[str, Any]:
+    if is_chat_endpoint(url):
+        return _chat_image_post(url, api_key, payload, timeout)
     body = json.dumps(payload).encode("utf-8")
     request = urllib.request.Request(
         url, data=body,
@@ -593,7 +738,7 @@ def cmd_text2img(args: argparse.Namespace) -> None:
             payload["quality"] = args.quality
         endpoint = _api_url(base_url, "images/generations")
         print(f"[sync] 提交生成请求到 {endpoint}...", file=sys.stderr)
-        result = http_post(endpoint, api_key, payload, timeout=180)
+        result = http_post(endpoint, api_key, payload, timeout=SYNC_TIMEOUT)
         paths = save_sync_data(result, args.output, args.format)
 
     _print_results(paths)
@@ -627,6 +772,15 @@ def cmd_img2img(args: argparse.Namespace) -> None:
         result = _agnes_generate(base_url, api_key, model, prompt, args,
                                  images=[encode_image_data_uri(args.image)])
         paths = save_sync_data(result, args.output, args.format)
+    elif detect_provider(base_url) == "chat":
+        # 聊天式网关没有 /images/edits：把参考图按多模态消息发过去（网关支持时生效）。
+        messages = [{"role": "user", "content": [
+            {"type": "text", "text": prompt},
+            {"type": "image_url", "image_url": {"url": encode_image_data_uri(args.image)}},
+        ]}]
+        result = http_post(_api_url(base_url, "images/generations"), api_key,
+                           {"model": model, "messages": messages}, timeout=SYNC_TIMEOUT)
+        paths = save_sync_data(result, args.output, args.format)
     else:
         # OpenAI 兼容 /images/edits：优先 multipart，失败时回退 JSON data-uri
         result = _post_edits_multipart(base_url, api_key, model, prompt, args)
@@ -638,6 +792,10 @@ def cmd_img2img(args: argparse.Namespace) -> None:
 def _post_edits_multipart(base_url: str, api_key: str, model: str,
                           prompt: str, args: argparse.Namespace) -> dict[str, Any]:
     """OpenAI /images/edits multipart 上传。纯标准库手工拼 multipart body。"""
+    if is_chat_endpoint(base_url):
+        # 聊天式网关没有 /images/edits；直接报错让调用方回退文生图，
+        # 不能把 multipart 打到 /chat/completions 上白烧一次额度。
+        fail("当前生图接口是聊天补全端点，不支持垫图（/images/edits）；请改走文生图。")
     path, mime = _check_image(args.image)
     try:
         img_bytes = path.read_bytes()
@@ -724,6 +882,15 @@ def cmd_variations(args: argparse.Namespace) -> None:
         result = _agnes_generate(base_url, api_key, model, prompt, args,
                                  images=[encode_image_data_uri(args.image)])
         paths = save_sync_data(result, args.output, args.format)
+    elif detect_provider(base_url) == "chat":
+        prompt = args.prompt or f"generate {args.n} variation(s) of the reference image"
+        messages = [{"role": "user", "content": [
+            {"type": "text", "text": prompt},
+            {"type": "image_url", "image_url": {"url": encode_image_data_uri(args.image)}},
+        ]}]
+        result = http_post(_api_url(base_url, "images/generations"), api_key,
+                           {"model": model, "messages": messages}, timeout=SYNC_TIMEOUT)
+        paths = save_sync_data(result, args.output, args.format)
     else:
         path, mime = _check_image(args.image)
         try:
@@ -778,8 +945,15 @@ def cmd_check(args: argparse.Namespace) -> None:
 
     if base_url:
         mode = detect_mode(base_url.rstrip("/"), None)
+        provider = detect_provider(base_url)
+        provider_note = {
+            "chat": "chat（聊天补全端点，已兼容：图片从正文 data-URI 解析）",
+            "agnes": "agnes",
+            "openai": "openai 兼容（/images/* 标准端点）",
+        }.get(provider, provider)
         print(f"\n自动检测模式：{mode}"
               f"（base_url 含 apimart → async，否则 → sync；可用 --mode 覆盖）")
+        print(f"接口类型：{provider_note}")
 
     if missing:
         print("\n[未就绪] 缺少：" + "、".join(missing))

@@ -160,11 +160,22 @@ function transformLink(seg: string): string {
   }
 }
 
+/**
+ * 给 HTML 里的 /api/media 地址拼版本号。产物就地重写时路径不变、内容变了，
+ * 浏览器会直接用缓存里的旧图（「图已经重画了，对话里还是老图」）。
+ * 版本号取这条消息正文的指纹：同一条消息稳定不变（不会反复重下），
+ * 新的一轮回复必然换新指纹 → 图重新拉取。
+ */
+function withMediaVersion(html: string, version: string | number): string {
+  return html.replace(/(\/api\/media\/[^"'\s?>]+)(?!\?)/g, `$1?v=${version}`);
+}
+
 /** 入口：整段 markdown 先按受保护区切开；普通文本段做变换，
- *  行内代码仅在「整体就是产物路径」时整体替换为链接。 */
-export function linkifyOutputs(md: string): string {
+ *  行内代码仅在「整体就是产物路径」时整体替换为链接。
+ *  version 给了就给媒体链接拼上缓存版本号（见 withMediaVersion）。 */
+export function linkifyOutputs(md: string, version?: string | number): string {
   if (!md || !md.includes('outputs')) return md;
-  return md
+  const html = md
     .split(PROTECT)
     .map((seg, i) => {
       if (i % 2 === 0) return transformSegment(seg);
@@ -175,6 +186,7 @@ export function linkifyOutputs(md: string): string {
       return transformLink(seg);
     })
     .join('');
+  return version === undefined ? html : withMediaVersion(html, version);
 }
 
 /** 渲染后的 HTML 里，把指向 /api/media 的链接改为新标签打开（点文件不离开工作台）。 */

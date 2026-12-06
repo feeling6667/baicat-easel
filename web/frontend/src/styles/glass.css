@@ -1,0 +1,495 @@
+/* ============================================================
+   「玻璃」主题 —— iOS / iPadOS 风格的 Liquid Glass 毛玻璃
+   参考开源实现：
+     nikdelvin/liquid-glass、JiaCheng2004/liquid-glass-react、dpawlikowski/liquid-glass
+     （iOS 26 Liquid Glass 的纯 CSS 复刻；这里取其中兼容性最好的“磨砂 + 高光描边”做法，
+       不用 SVG 折射滤镜，Chrome / Edge / Firefox 都能正常显示）
+   核心规则：
+     1. 玻璃要有东西可磨：整页铺一张柔和的彩色“壁纸”，所有面板都是半透明磨砂玻璃
+     2. 玻璃三件套：背景模糊 + 饱和度提升、半透明白底、顶部亮边（高光）+ 柔和投影
+     3. 系统蓝是唯一强调色；字体用苹方 / SF / Segoe UI Variable，大标题粗、字距收紧
+     4. 大圆角：面板 22–28px，按钮和分段控件全部胶囊
+     5. 侧边栏和输入框做成“浮起来”的玻璃面板，像 iPadOS 侧栏和 iOS 底部栏
+   不想要了：删掉 src/index.css 最后一行 `@import './styles/glass.css';` 即可还原。
+   ============================================================ */
+
+:root {
+  --font-sans: -apple-system, 'SF Pro Display', 'SF Pro Text', 'PingFang SC', 'Segoe UI Variable Display',
+    'Segoe UI Variable', 'Segoe UI', 'Noto Sans SC Variable', 'Microsoft YaHei', sans-serif;
+  --font-serif: var(--font-sans);
+  --font-mono: 'SF Mono', 'JetBrains Mono', 'Cascadia Code', Consolas, monospace;
+
+  /* ---- 壁纸：iOS 那种柔和的蓝紫粉渐变 ---- */
+  --wallpaper:
+    radial-gradient(900px 640px at 8% 6%, #b9d4ff 0%, transparent 60%),
+    radial-gradient(760px 560px at 92% 4%, #f6c9e6 0%, transparent 58%),
+    radial-gradient(820px 620px at 70% 96%, #c9c3ff 0%, transparent 60%),
+    radial-gradient(700px 520px at 14% 92%, #bfeee6 0%, transparent 58%),
+    linear-gradient(160deg, #eef3fb 0%, #f4effa 50%, #eef5f8 100%);
+
+  /* ---- 玻璃材质 ---- */
+  --glass-bg: rgba(255, 255, 255, 0.52);
+  --glass-bg-strong: rgba(255, 255, 255, 0.72);
+  --glass-bg-thin: rgba(255, 255, 255, 0.34);
+  --glass-border: rgba(255, 255, 255, 0.70);
+  --glass-edge: linear-gradient(160deg, rgba(255,255,255,0.95), rgba(255,255,255,0.35) 40%, rgba(255,255,255,0.15) 60%, rgba(255,255,255,0.65));
+  --glass-blur: 28px;
+  --glass-filter: blur(var(--glass-blur)) saturate(185%);
+  --glass-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.85),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.25),
+    0 1px 2px rgba(30, 40, 80, 0.04),
+    0 10px 36px rgba(40, 50, 110, 0.10);
+  --glass-shadow-hover:
+    inset 0 1px 0 rgba(255, 255, 255, 0.95),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.3),
+    0 2px 4px rgba(30, 40, 80, 0.05),
+    0 18px 50px rgba(40, 50, 110, 0.16);
+  --glass-tint: rgba(255, 255, 255, 0.40);
+
+  /* ---- 中性色（iOS 系统灰） ---- */
+  --paper: transparent;
+  --bg: #f2f4f8;
+  --bg-elev: rgba(255, 255, 255, 0.72);
+  --surface: rgba(255, 255, 255, 0.72);
+  --surface-2: rgba(118, 118, 128, 0.10);
+  --surface-hover: rgba(118, 118, 128, 0.14);
+  --border: rgba(60, 60, 67, 0.12);
+  --border-strong: rgba(60, 60, 67, 0.22);
+  --text: #1c1c1e;
+  --text-secondary: #3c3c43;
+  --text-tertiary: #6e6e73;
+
+  /* ---- 系统蓝 ---- */
+  --accent: #0a6cff;
+  --accent-start: #0060df;
+  --accent-end: #0060df;
+  --accent-soft: rgba(10, 108, 255, 0.10);
+  --accent-soft-strong: rgba(10, 108, 255, 0.18);
+  --accent-gradient-soft: rgba(10, 108, 255, 0.08);
+  --on-accent: #ffffff;
+
+  --page-backdrop: transparent;
+  --sidebar-bg: var(--glass-bg);
+  --overlay: rgba(20, 24, 40, 0.28);
+  --dash-wash: none;
+  --btn-ink-bg: var(--accent);
+  --btn-ink-fg: #ffffff;
+  --code-bg: rgba(118, 118, 128, 0.12);
+
+  --radius-xs: 6px;
+  --radius-sm: 10px;
+  --radius: 14px;
+  --radius-lg: 22px;
+  --radius-xl: 28px;
+
+  --shadow-sm: 0 1px 2px rgba(30, 40, 80, 0.06);
+  --shadow-md: 0 10px 36px rgba(40, 50, 110, 0.12);
+  --shadow-lg: 0 24px 70px rgba(30, 40, 90, 0.22);
+  --ring: 0 0 0 4px rgba(10, 108, 255, 0.22);
+  --glow: 0 0 0 1px rgba(10, 108, 255, 0.45), 0 0 0 5px rgba(10, 108, 255, 0.14);
+
+  --ease-spring: cubic-bezier(0.32, 0.72, 0, 1);
+  --sidebar-width: 252px;
+}
+
+:root[data-theme='dark'] {
+  --wallpaper:
+    radial-gradient(900px 640px at 8% 6%, rgba(46, 84, 190, 0.55) 0%, transparent 60%),
+    radial-gradient(760px 560px at 92% 4%, rgba(150, 60, 140, 0.42) 0%, transparent 58%),
+    radial-gradient(820px 620px at 70% 96%, rgba(90, 70, 200, 0.45) 0%, transparent 60%),
+    radial-gradient(700px 520px at 14% 92%, rgba(20, 120, 120, 0.38) 0%, transparent 58%),
+    linear-gradient(160deg, #0d0f18 0%, #120f1c 50%, #0c1218 100%);
+
+  --glass-bg: rgba(38, 40, 52, 0.48);
+  --glass-bg-strong: rgba(44, 46, 60, 0.72);
+  --glass-bg-thin: rgba(38, 40, 52, 0.30);
+  --glass-border: rgba(255, 255, 255, 0.12);
+  --glass-edge: linear-gradient(160deg, rgba(255,255,255,0.32), rgba(255,255,255,0.06) 40%, rgba(255,255,255,0.03) 60%, rgba(255,255,255,0.16));
+  --glass-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.14),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.04),
+    0 10px 36px rgba(0, 0, 0, 0.40);
+  --glass-shadow-hover:
+    inset 0 1px 0 rgba(255, 255, 255, 0.2),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.05),
+    0 18px 50px rgba(0, 0, 0, 0.5);
+  --glass-tint: rgba(255, 255, 255, 0.06);
+
+  --bg: #14151c;
+  --bg-elev: rgba(44, 46, 60, 0.72);
+  --surface: rgba(44, 46, 60, 0.72);
+  --surface-2: rgba(118, 118, 128, 0.20);
+  --surface-hover: rgba(118, 118, 128, 0.28);
+  --border: rgba(255, 255, 255, 0.10);
+  --border-strong: rgba(255, 255, 255, 0.18);
+  --text: #f5f5f7;
+  --text-secondary: rgba(235, 235, 245, 0.78);
+  --text-tertiary: #98989f;
+
+  --accent: #0a6cff;
+  --accent-start: #64b5ff;
+  --accent-end: #64b5ff;
+  --accent-soft: rgba(100, 181, 255, 0.14);
+  --accent-soft-strong: rgba(100, 181, 255, 0.24);
+  --accent-gradient-soft: rgba(100, 181, 255, 0.10);
+  --on-accent: #ffffff;
+
+  --overlay: rgba(0, 0, 0, 0.5);
+  --code-bg: rgba(0, 0, 0, 0.30);
+  --ring: 0 0 0 4px rgba(100, 181, 255, 0.28);
+  --glow: 0 0 0 1px rgba(100, 181, 255, 0.55), 0 0 0 5px rgba(100, 181, 255, 0.16);
+}
+
+/* ============ 壁纸 + 透明的页面容器 ============ */
+html, body { background: var(--bg); }
+body {
+  font-family: var(--font-sans); letter-spacing: -0.01em; line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+.app-layout { background: var(--wallpaper); background-attachment: fixed; }
+.main-content, .page-host, .chat-page, .dash-page { background: transparent; }
+::selection { background: rgba(10, 108, 255, 0.24); color: inherit; }
+
+/* ============ 玻璃材质：一个通用的“配方” ============ */
+.card,
+.sidebar,
+.composer,
+.modal,
+.drawer,
+.question-card,
+.toast,
+.suggestion-card,
+.msg-col.assistant .message-bubble.assistant,
+.dash-stat {
+  background:
+    linear-gradient(var(--glass-bg), var(--glass-bg)) padding-box,
+    var(--glass-edge) border-box;
+  border: 1px solid transparent;
+  backdrop-filter: var(--glass-filter);
+  -webkit-backdrop-filter: var(--glass-filter);
+  box-shadow: var(--glass-shadow);
+}
+/* 浮层（弹窗、抽屉、提示）要更实一点，保证读得清 */
+.modal, .drawer, .toast {
+  background:
+    linear-gradient(var(--glass-bg-strong), var(--glass-bg-strong)) padding-box,
+    var(--glass-edge) border-box;
+}
+.card { border-radius: var(--radius-lg); transition: box-shadow 0.35s var(--ease-spring), transform 0.35s var(--ease-spring); }
+.card-hover:hover { transform: translateY(-2px) scale(1.005); box-shadow: var(--glass-shadow-hover); border-color: transparent; }
+.overlay, .drawer-overlay { backdrop-filter: blur(8px) saturate(140%); -webkit-backdrop-filter: blur(8px) saturate(140%); }
+.modal { border-radius: var(--radius-xl); }
+/* 设置面板是密集表单：用更实的玻璃 */
+.settings-overlay .card {
+  background:
+    linear-gradient(var(--glass-bg-strong), var(--glass-bg-strong)) padding-box,
+    var(--glass-edge) border-box;
+}
+/* 系统开了“减少透明度”时退回实底 */
+@media (prefers-reduced-transparency: reduce) {
+  .card, .sidebar, .composer, .modal, .drawer, .question-card, .toast, .suggestion-card,
+  .msg-col.assistant .message-bubble.assistant, .dash-stat {
+    backdrop-filter: none; -webkit-backdrop-filter: none;
+    background: var(--bg) padding-box, var(--glass-edge) border-box;
+  }
+}
+
+/* ============ 按钮 / 控件：iOS 胶囊 ============ */
+.btn {
+  border-radius: var(--radius-pill); border: none; font-weight: 600; letter-spacing: -0.01em;
+  background: rgba(118, 118, 128, 0.12); color: var(--text); padding: 9px 18px;
+  transition: transform 0.25s var(--ease-spring), background 0.2s, filter 0.2s;
+}
+.btn:hover:not(:disabled) { background: rgba(118, 118, 128, 0.18); border: none; }
+.btn:active:not(:disabled) { transform: scale(0.97); }
+.btn-primary, .btn-primary:hover:not(:disabled) {
+  background: var(--accent); color: #fff;
+  box-shadow: inset 0 1px 0 rgba(255,255,255,0.35), 0 6px 18px rgba(10, 108, 255, 0.32);
+}
+.btn-primary:hover:not(:disabled) { filter: brightness(1.06); }
+.btn-ghost { background: transparent; }
+.btn-danger { background: rgba(255, 59, 48, 0.12); color: #d70015; }
+:root[data-theme='dark'] .btn-danger { color: #ff6961; }
+
+.badge { border-radius: var(--radius-pill); border: none; background: rgba(118, 118, 128, 0.14); font-weight: 600; }
+.badge-accent { background: var(--accent-soft); color: var(--accent-start); }
+
+/* 筛选标签 → iOS 分段控件的手感 */
+.chip { border-radius: var(--radius-pill); border: none; background: rgba(118, 118, 128, 0.12); color: var(--text); font-weight: 500; }
+.chip:hover { background: rgba(118, 118, 128, 0.18); }
+.chip.active {
+  background: var(--glass-bg-strong); color: var(--text); font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0,0,0,0.06), 0 3px 10px rgba(0,0,0,0.08);
+}
+
+.field {
+  background: rgba(118, 118, 128, 0.10); border: 1px solid transparent; border-radius: var(--radius);
+}
+.field:focus { background: var(--glass-bg-strong); border-color: rgba(10, 108, 255, 0.5); box-shadow: var(--ring); }
+.persona-select {
+  background-color: rgba(118, 118, 128, 0.12); border: none; border-radius: var(--radius-pill);
+  height: 36px; padding-left: 14px; font-weight: 500;
+}
+
+.page-title { font-family: var(--font-sans); font-size: 30px; font-weight: 700; letter-spacing: -0.02em; }
+.page-title svg { color: var(--accent); }
+.page-subtitle { color: var(--text-tertiary); font-size: 15px; }
+.section-title { text-transform: none; letter-spacing: -0.01em; font-size: 15px; font-weight: 600; color: var(--text); }
+.section-title::after { background: var(--border); }
+
+/* ============ 侧边栏：悬浮的玻璃面板（像 iPadOS 侧栏） ============ */
+.sidebar {
+  height: calc(100% - 24px); margin: 12px 0 12px 12px;
+  border-radius: var(--radius-xl); overflow: hidden;
+}
+.sidebar-header { border-bottom: none; padding-top: 18px; }
+.sidebar-nav { gap: var(--space-4); }
+.nav-group-label { font-size: 12px; font-weight: 600; letter-spacing: 0; color: var(--text-tertiary); padding: 0 12px 4px; }
+.nav-item {
+  font-size: 15px; font-weight: 500; color: var(--text); padding: 9px 12px; gap: 12px;
+  border-radius: var(--radius); letter-spacing: -0.01em;
+  transition: background 0.25s var(--ease-spring), transform 0.25s var(--ease-spring);
+}
+.nav-item .nav-icon { color: var(--accent); }
+.nav-item:hover { background: rgba(118, 118, 128, 0.10); color: var(--text); }
+.nav-item:active { transform: scale(0.98); }
+.nav-item.active,
+:root[data-theme='dark'] .nav-item.active {
+  background: var(--accent); color: #fff; font-weight: 600;
+  box-shadow: inset 0 1px 0 rgba(255,255,255,0.3), 0 6px 16px rgba(10, 108, 255, 0.28);
+}
+.nav-item.active .nav-icon,
+:root[data-theme='dark'] .nav-item.active .nav-icon { color: #fff; }
+.nav-item.active::before { display: none; }
+
+.sidebar-section-header { padding: 14px 12px 6px; }
+.sidebar-section-title { font-size: 12px; font-weight: 600; letter-spacing: 0; text-transform: none; color: var(--text-tertiary); }
+.new-chat-btn {
+  border: none; border-radius: var(--radius-pill); background: var(--accent-soft); color: var(--accent-start);
+  font-weight: 600; padding: 5px 12px;
+}
+.new-chat-btn:hover { background: var(--accent-soft-strong); color: var(--accent-start); border: none; }
+.session-item { border-radius: var(--radius-sm); padding: 8px 12px; font-size: 14px; color: var(--text-secondary); }
+.session-item:hover { background: rgba(118, 118, 128, 0.10); color: var(--text); }
+.session-item.active,
+:root[data-theme='dark'] .session-item.active {
+  background: var(--glass-bg-strong); color: var(--text); font-weight: 600; box-shadow: 0 1px 3px rgba(0,0,0,0.06);
+}
+:root[data-theme='dark'] .session-item.active { background: rgba(255,255,255,0.10); }
+.archived-header { text-transform: none; letter-spacing: 0; font-weight: 600; }
+.sidebar-status { border-top: 1px solid var(--border); }
+.status-dot { box-shadow: 0 0 0 3px rgba(52, 199, 89, 0.18); background: #34c759; }
+.status-dot.offline { box-shadow: 0 0 0 3px rgba(255, 59, 48, 0.18); background: #ff3b30; }
+.settings-gear, .sidebar-collapse-btn { border-radius: var(--radius-pill); background: rgba(118,118,128,0.12); border: none; }
+.sidebar.is-collapsed { border-radius: 22px; }
+
+/* 手机挂件：和其他玻璃面板一个配方——半透明白底 + 高光描边 + 耳语阴影 */
+.sidebar-pendant {
+  background:
+    linear-gradient(var(--glass-bg-strong), var(--glass-bg-strong)) padding-box,
+    var(--glass-edge) border-box;
+  border: 1px solid transparent;
+  backdrop-filter: var(--glass-filter); -webkit-backdrop-filter: var(--glass-filter);
+  box-shadow: var(--glass-shadow);
+  transition: transform 0.25s var(--ease-spring), box-shadow 0.25s var(--ease-spring);
+}
+.sidebar-pendant:active { transform: scale(0.94); }
+@media (max-width: 680px) {
+  .sidebar.is-mobile {
+    border-radius: 0 var(--radius-xl) var(--radius-xl) 0;
+  }
+}
+
+/* ============ 工作台：iOS 大标题 + 小组件 ============ */
+.dash-page { padding-top: 34px; }
+.dash-page > * { max-width: 1120px; }
+.dash-hero { margin-bottom: 22px; }
+.dash-hero-kicker { font-size: 13px; font-weight: 600; letter-spacing: 0.02em; color: var(--text-tertiary); text-transform: uppercase; }
+.dash-hero-title {
+  font-family: var(--font-sans); font-size: clamp(30px, 3.6vw, 40px); font-weight: 700;
+  letter-spacing: -0.03em; line-height: 1.12; margin-top: 4px;
+}
+.dash-hero-sub { font-size: 15px; color: var(--text-secondary); }
+.dash-hero-actions .btn { padding: 11px 22px; font-size: 15px; }
+.dash-hero-actions .btn:not(.btn-primary) {
+  background:
+    linear-gradient(var(--glass-bg), var(--glass-bg)) padding-box,
+    var(--glass-edge) border-box;
+  border: 1px solid transparent;
+  backdrop-filter: var(--glass-filter); -webkit-backdrop-filter: var(--glass-filter);
+  box-shadow: var(--glass-shadow);
+}
+
+/* 四个数字：四块独立的玻璃小组件 */
+.dash-statbar.card,
+.dash-statbar {
+  display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px;
+  padding: 0; margin-bottom: 18px;
+  background: none; border: none; box-shadow: none; border-radius: 0;
+  backdrop-filter: none; -webkit-backdrop-filter: none;
+}
+.dash-stat {
+  border-radius: var(--radius-lg); padding: 18px 20px 20px; gap: 10px;
+  transition: transform 0.35s var(--ease-spring), box-shadow 0.35s var(--ease-spring);
+}
+.dash-stat + .dash-stat { box-shadow: var(--glass-shadow); }
+.dash-stat:hover, .dash-page .dash-stat:hover {
+  transform: translateY(-3px);
+  background:
+    linear-gradient(var(--glass-bg-strong), var(--glass-bg-strong)) padding-box,
+    var(--glass-edge) border-box;
+  box-shadow: var(--glass-shadow-hover);
+}
+.dash-stat-val { font-size: 34px; font-weight: 700; letter-spacing: -0.03em; line-height: 1; color: var(--text); }
+.dash-stat:hover .dash-stat-val { color: var(--text); }
+.dash-stat-label { font-size: 13px; font-weight: 500; color: var(--text-secondary); order: -1; }
+/* 每个小组件一个彩色圆形图标，像 iOS 设置里的图标 */
+.dash-stat-label svg {
+  width: 26px; height: 26px; padding: 6px; border-radius: 8px; color: #fff; box-sizing: border-box;
+  background: #0a84ff; box-shadow: inset 0 1px 0 rgba(255,255,255,0.35);
+}
+.dash-stat:nth-child(2) .dash-stat-label svg { background: #ff9f0a; }
+.dash-stat:nth-child(3) .dash-stat-label svg { background: #af52de; }
+.dash-stat:nth-child(4) .dash-stat-label svg { background: #30b85a; }
+.dash-stat-label { gap: 8px; }
+@media (max-width: 760px) {
+  .dash-statbar.card, .dash-statbar { grid-template-columns: repeat(2, 1fr); }
+}
+
+/* 常用入口：一排玻璃胶囊 */
+.dash-shortcuts { gap: 8px; margin-bottom: 24px; }
+.dash-shortcuts-label { font-size: 13px; font-weight: 600; color: var(--text-tertiary); margin-right: 4px; }
+.dash-shortcut {
+  border-radius: var(--radius-pill); padding: 7px 16px; font-size: 14px; font-weight: 500; color: var(--text);
+  background: var(--glass-bg-thin); border: 1px solid var(--glass-border);
+  backdrop-filter: blur(16px) saturate(160%); -webkit-backdrop-filter: blur(16px) saturate(160%);
+}
+.dash-shortcut:hover { background: var(--glass-bg-strong); border-color: var(--glass-border); color: var(--accent-start); }
+
+/* 栏目卡 */
+.dash-columns, .dash-col { gap: 16px; }
+.dash-card { padding: 20px 22px; }
+.dash-card-head { align-items: center; margin-bottom: 6px; }
+.dash-card-head > span { font-family: var(--font-sans); font-size: 18px; font-weight: 700; letter-spacing: -0.02em; gap: 0; }
+.dash-card-head > span::before { display: none; }
+.dash-more { color: var(--accent-start); font-size: 14px; font-weight: 500; }
+.dash-more:hover, :root[data-theme='dark'] .dash-more:hover { color: var(--accent-start); opacity: 0.8; }
+
+/* 列表：iOS 分组列表的样子——行间极细分隔线，悬停整行轻灰 */
+.dash-idea, .dash-sched, .dash-output {
+  margin: 0 -12px; padding: 11px 12px; border-radius: var(--radius-sm);
+  border-bottom: none; box-shadow: inset 0 -0.5px 0 var(--border); font-size: 15px;
+}
+.dash-idea:last-child, .dash-sched:last-child, .dash-output:last-child { box-shadow: none; }
+.dash-idea::before, .dash-sched::before, .dash-output::before { content: none; }
+.dash-idea:hover, .dash-sched:hover, .dash-output:hover { background: rgba(118, 118, 128, 0.10); }
+.dash-idea:hover .dash-idea-title, .dash-sched:hover .dash-sched-title, .dash-output:hover .dash-output-name,
+:root[data-theme='dark'] .dash-idea:hover .dash-idea-title,
+:root[data-theme='dark'] .dash-sched:hover .dash-sched-title,
+:root[data-theme='dark'] .dash-output:hover .dash-output-name { color: var(--text); }
+.dash-idea-go, :root[data-theme='dark'] .dash-idea-go { color: var(--accent-start); font-weight: 600; }
+.dash-sched-date { color: var(--accent-start); font-weight: 600; }
+.dash-trend-plat { font-size: 13px; font-weight: 600; letter-spacing: 0; text-transform: none; color: var(--text-tertiary); }
+.dash-trend-item { padding: 8px 8px; margin: 0 -8px; border-radius: var(--radius-sm); font-size: 15px; align-items: center; }
+.dash-trend-item:hover { background: rgba(118, 118, 128, 0.10); }
+.dash-trend-item:hover .dash-trend-title, :root[data-theme='dark'] .dash-trend-item:hover .dash-trend-title { color: var(--text); }
+.dash-trend-num {
+  display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
+  width: 22px; height: 22px; border-radius: 50%; font-size: 12px; font-weight: 700;
+  background: rgba(118, 118, 128, 0.14); color: var(--text-secondary);
+}
+.dash-trend-group .dash-trend-item:nth-child(2) .dash-trend-num { background: #ff3b30; color: #fff; }
+.dash-trend-group .dash-trend-item:nth-child(3) .dash-trend-num { background: #ff9500; color: #fff; }
+.dash-trend-group .dash-trend-item:nth-child(4) .dash-trend-num { background: #ffcc00; color: #3a2a00; }
+
+/* 创作数据 */
+.dash-page :is(.ana-stat, .ana-metric, .ana-note) { background: rgba(255, 255, 255, 0.36); }
+:root[data-theme='dark'] .dash-page :is(.ana-stat, .ana-metric, .ana-note) { background: rgba(255, 255, 255, 0.06); }
+.ana-stat, .ana-metric, .ana-note { border-radius: var(--radius); }
+.ana-stat-val, .ana-metric-val { font-weight: 700; letter-spacing: -0.02em; }
+.ana-plats .chip { background: rgba(118, 118, 128, 0.12); border: none; color: var(--text); }
+.ana-plats .chip:hover { background: rgba(118, 118, 128, 0.18); border: none; color: var(--text); }
+.ana-plats .chip.active { background: var(--glass-bg-strong); color: var(--text); border: none; font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0,0,0,0.06), 0 3px 10px rgba(0,0,0,0.08); }
+.ana-win { border: none; background: rgba(118, 118, 128, 0.12); }
+.ana-win.on { background: var(--glass-bg-strong); color: var(--text); box-shadow: 0 1px 2px rgba(0,0,0,0.06), 0 3px 10px rgba(0,0,0,0.08); }
+
+/* ============ 对话：iMessage 的气泡 + 浮起的玻璃输入栏 ============ */
+.chat-thread, .chat-input-inner { max-width: 800px; }
+.chat-input-area { background: none; padding-bottom: 20px; }
+
+.chat-hero-brand { font-family: var(--font-sans); font-style: normal; font-weight: 700; letter-spacing: -0.02em; }
+.chat-hero-title { font-family: var(--font-sans); font-size: clamp(30px, 3.6vw, 40px); font-weight: 700; letter-spacing: -0.03em; }
+.chat-hero-sub { font-size: 16px; color: var(--text-secondary); }
+.suggestion-card { border-radius: var(--radius-lg); padding: 16px 18px; }
+.suggestion-card:hover { box-shadow: var(--glass-shadow-hover); }
+.suggestion-title { font-weight: 600; }
+.suggestion-card:hover .suggestion-title { color: var(--text); }
+.suggestion-icon {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 34px; height: 34px; border-radius: 10px; line-height: 1; font-size: 17px;
+  background: rgba(255, 255, 255, 0.6); box-shadow: inset 0 1px 0 rgba(255,255,255,0.9), 0 2px 6px rgba(0,0,0,0.06);
+}
+:root[data-theme='dark'] .suggestion-icon { background: rgba(255,255,255,0.10); box-shadow: inset 0 1px 0 rgba(255,255,255,0.15); }
+
+/* 输入栏：一整块悬浮玻璃，聚焦时蓝色光圈 */
+.composer { border-radius: var(--radius-xl); padding: 14px 16px 10px; }
+.composer:focus-within, .composer-hero:focus-within { box-shadow: var(--glass-shadow), var(--glow); }
+.composer-hero { box-shadow: var(--glass-shadow-hover); }
+.chat-input { font-size: 15.5px; }
+.send-btn {
+  width: 34px; height: 34px; border-radius: 50%; background: var(--accent); color: #fff;
+  box-shadow: inset 0 1px 0 rgba(255,255,255,0.35), 0 4px 12px rgba(10, 108, 255, 0.35);
+}
+.send-btn:disabled { background: rgba(118, 118, 128, 0.3); box-shadow: none; opacity: 1; }
+
+/* 我发的：iMessage 蓝色气泡；AI 的：玻璃气泡 */
+.message-row { margin-bottom: 18px; }
+.message-bubble.user,
+:root[data-theme='dark'] .message-bubble.user {
+  background: linear-gradient(180deg, #2b8cff, #0a6cff); color: #fff; border: none;
+  border-radius: 22px; border-bottom-right-radius: 8px; padding: 10px 16px; font-size: 15.5px;
+  box-shadow: 0 6px 18px rgba(10, 108, 255, 0.22);
+}
+.message-bubble.user a { color: #fff; text-decoration: underline; }
+.msg-col.assistant .message-bubble.assistant {
+  border-radius: 22px; border-top-left-radius: 8px; padding: 16px 20px;
+  font-size: 15.5px; line-height: 1.7; color: var(--text);
+}
+.message-bubble.assistant h1, .message-bubble.assistant h2,
+.message-bubble.assistant h3, .message-bubble.assistant h4 { font-weight: 700; letter-spacing: -0.02em; }
+.message-bubble.assistant h2 { font-size: 19px; }
+.message-bubble.assistant h3 { font-size: 16.5px; }
+.message-bubble.assistant strong { font-weight: 600; color: var(--text); }
+.message-bubble.assistant a { color: var(--accent-start); }
+.message-bubble.assistant ul > li::marker { color: var(--accent); }
+.message-bubble.assistant ol > li::marker { color: var(--accent-start); font-weight: 600; }
+.message-bubble.assistant blockquote {
+  border-left: 3px solid var(--accent); background: var(--accent-soft); color: var(--text-secondary);
+  padding: 10px 14px; border-radius: 0 var(--radius) var(--radius) 0;
+}
+.message-bubble.assistant code { background: var(--code-bg); border: none; border-radius: 6px; }
+.message-bubble.assistant pre { background: rgba(255,255,255,0.5); border: 1px solid var(--border); border-radius: var(--radius); }
+:root[data-theme='dark'] .message-bubble.assistant pre { background: rgba(0,0,0,0.28); }
+.message-bubble.assistant table { border-radius: var(--radius); overflow: hidden; }
+.message-bubble.assistant th, .message-bubble.assistant td { border: none; border-bottom: 0.5px solid var(--border-strong); }
+.message-bubble.assistant th { background: rgba(118, 118, 128, 0.10); font-weight: 600; }
+.message-bubble.assistant tr:nth-child(even) td { background: none; }
+.thinking-block { background: rgba(118, 118, 128, 0.08); border-left: none; border-radius: var(--radius); }
+.streaming-cursor { background: var(--accent); border-radius: 2px; }
+.msg-action { border-radius: var(--radius-pill); }
+
+/* 问答卡片 */
+.question-card { border-radius: var(--radius-lg); }
+.question-card__chip { background: var(--accent-soft); color: var(--accent-start); border-radius: var(--radius-pill); }
+.question-card__option { border-radius: var(--radius); background: rgba(255,255,255,0.45); border-color: var(--border); }
+:root[data-theme='dark'] .question-card__option { background: rgba(255,255,255,0.05); }
+.question-card__option:hover:not(:disabled) { border-color: rgba(10,108,255,0.45); box-shadow: none; }
+.question-card__submit, .question-card__custom button { border-radius: var(--radius-pill); }
+.question-card__custom input { border-radius: var(--radius-pill); background: rgba(118,118,128,0.10); border-color: transparent; }
+
+/* 动画：iOS 的弹簧感；系统要求减少动态时关掉 */
+@media (prefers-reduced-motion: reduce) {
+  .card, .dash-stat, .btn, .nav-item { transition: none; }
+}

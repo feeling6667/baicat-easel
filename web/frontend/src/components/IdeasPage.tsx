@@ -1,10 +1,13 @@
-import { useState, useEffect, useCallback, useMemo } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { fetchIdeas, createIdea, updateIdea, deleteIdea, createSchedule } from '../lib/api';
-import type { Idea, IdeaInput, IdeaStats } from '../lib/api';
-import { IconIdea, IconEdit, IconTrash, IconChat, IconCalendar, IconChevron } from './icons';
+import type { Idea, IdeaInput, IdeaStats, TopicRef } from '../lib/api';
+import { IconIdea, IconEdit, IconTrash, IconChat, IconCalendar, IconChevron, IconArena } from './icons';
+import type { ArenaLaunchPayload } from './ArenaPage';
 
 interface IdeasPageProps {
-  onUseTopic: (title: string) => void;
+  // 这里只有一个标题，传字符串；上一层同时收字符串和完整选题（带链接）。
+  onUseTopic: (topic: TopicRef | string) => void;
+  onLaunchArena: (payload: ArenaLaunchPayload) => void;
 }
 
 const COLUMNS: { key: string; label: string; color: string }[] = [
@@ -13,7 +16,17 @@ const COLUMNS: { key: string; label: string; color: string }[] = [
   { key: 'done', label: '已完成', color: 'var(--layer-publish)' },
 ];
 const NEXT: Record<string, string> = { pending: 'doing', doing: 'done', done: 'pending' };
-const EMPTY: IdeaInput = { title: '', note: '', source: '', status: 'pending' };
+const EMPTY: IdeaInput = { title: '', note: '', source: '', source_url: '', status: 'pending' };
+
+function sourceLink(value?: string): string | undefined {
+  if (!value || typeof value !== 'string' || value.length > 8192 || /[\s\\]/.test(value)
+    || Array.from(value).some(char => char.charCodeAt(0) < 32 || char.charCodeAt(0) === 127)) return undefined;
+  try {
+    const url = new URL(value);
+    if (['http:', 'https:'].includes(url.protocol) && url.hostname && !url.username && !url.password && url.port !== '0') return value;
+  } catch { /* Old or hand-edited records need not contain a valid URL. */ }
+  return undefined;
+}
 
 type SortKey = 'created' | 'views';
 const SORTS: { key: SortKey; label: string }[] = [
@@ -58,7 +71,7 @@ export function statsLine(stats: IdeaStats | null | undefined): string {
 
 /** 作品链接取值：缺失 / 空串 / 纯空白 / 非字符串 一律视为「没有链接」，此时不渲染 <a>。 */
 export function ideaUrl(it: Idea): string {
-  return typeof it.url === 'string' ? it.url.trim() : '';
+  return sourceLink(it.source_url || it.url) || '';
 }
 
 /** 播放量取值：非数字 / null 一律视作「没有播放量」。 */
@@ -87,12 +100,79 @@ export function sortIdeas(list: Idea[], key: SortKey): Idea[] {
     .map((x) => x.it);
 }
 
-export default function IdeasPage({ onUseTopic }: IdeasPageProps) {
+interface ClampTextProps {
+  text: string;
+  /** 卡片里这一段最多露几行 */
+  lines: number;
+  open: boolean;
+  onToggle: () => void;
+  className?: string;
+  /** 传了就当外链渲染（标题带外链的情况） */
+  href?: string;
+  linkIcon?: boolean;
+}
+
+/**
+ * 长正文折叠。是否真被截断不靠字数猜（列宽、字号、中英混排都会变），
+ * 而是渲染后拿 scrollHeight 和 clientHeight 比：超出才挂折叠类和「展开全文」。
+ * 展开时不重新量——那时没折叠，量出来必然「没截断」，按钮会当场消失。
+ */
+function ClampText({ text, lines, open, onToggle, className = '', href, linkIcon }: ClampTextProps) {
+  const ref = useRef<HTMLElement | null>(null);
+  const [clipped, setClipped] = useState(false);
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || open) return;
+    const measure = () => setClipped(el.scrollHeight - el.clientHeight > 1);
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [text, open, lines]);
+
+  // 折叠类始终挂着（行数够的本来也截不到），不然没折叠就量不出「超没超」，永远显示不出按钮。
+  const cls = [className, open ? '' : 'idea-clamp'].filter(Boolean).join(' ');
+  const style = { WebkitLineClamp: lines } as React.CSSProperties;
+  const body = <>{text}{linkIcon && <IconLinkOut size={12} />}</>;
+
+  const toggle = (
+    <button type="button" className="idea-more" onClick={onToggle}>
+      {open ? '收起' : `展开全文 · ${text.length} 字`}
+    </button>
+  );
+
+  return (
+    <>
+      {/* 展开的稿子可能几千字，收起按钮放上面，不用滚到底才能收回去 */}
+      {open && toggle}
+      {href ? (
+        <a ref={ref as React.RefObject<HTMLAnchorElement>} className={cls} style={style}
+          href={href} target="_blank" rel="noopener noreferrer" title={href}>{body}</a>
+      ) : (
+        <div ref={ref as React.RefObject<HTMLDivElement>} className={cls} style={style}>{body}</div>
+      )}
+      {clipped && !open && toggle}
+    </>
+  );
+}
+
+export default function IdeasPage({ onUseTopic, onLaunchArena }: IdeasPageProps) {
   const [ideas, setIdeas] = useState<Idea[]>([]);
   const [form, setForm] = useState<IdeaInput | null>(null);
   const [editId, setEditId] = useState<string | null>(null);
   const [toast, setToast] = useState('');
   const [sortKey, setSortKey] = useState<SortKey>('created');
+  // 展开状态按「卡片 id:字段」记，换排序/重新拉数据不丢；刷新页面回到折叠。
+  const [expanded, setExpanded] = useState<Set<string>>(new Set());
+  const toggleExpanded = useCallback((key: string) => {
+    setExpanded((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key); else next.add(key);
+      return next;
+    });
+  }, []);
+  const [saveError, setSaveError] = useState('');
 
   const load = useCallback(() => { fetchIdeas().then(setIdeas).catch(() => {}); }, []);
   useEffect(() => { load(); }, [load]);
@@ -108,23 +188,35 @@ export default function IdeasPage({ onUseTopic }: IdeasPageProps) {
     };
   }, [ideas, sortKey]);
 
-  const openNew = () => { setEditId(null); setForm({ ...EMPTY }); };
+  const openNew = () => { setEditId(null); setSaveError(''); setForm({ ...EMPTY }); };
   const openEdit = (it: Idea) => {
     // url / stats 原样带回表单，保存时不被抹掉
-    setEditId(it.id);
-    setForm({ title: it.title, note: it.note, source: it.source, status: it.status, url: it.url, stats: it.stats });
+    setEditId(it.id); setSaveError('');
+    setForm({ title: it.title, note: it.note, source: it.source, status: it.status, url: it.url, source_url: it.source_url || it.url || '', stats: it.stats });
   };
   const save = async () => {
     if (!form || !form.title.trim()) return;
-    if (editId) await updateIdea(editId, form); else await createIdea(form);
+    setSaveError('');
+    try {
+      if (editId) await updateIdea(editId, form); else await createIdea(form);
+    } catch (error) {
+      setSaveError(error instanceof Error ? error.message : '保存选题失败，请稍后重试。');
+      return;
+    }
     setForm(null); setEditId(null); load();
   };
   const advance = async (it: Idea) => { await updateIdea(it.id, { ...it, status: NEXT[it.status] }); load(); };
   const remove = async (it: Idea) => { await deleteIdea(it.id); load(); };
   const schedule = async (it: Idea) => {
+    // 用本地日期（日历页按本地渲染）：toISOString 是 UTC，东八区 0-8 点会落到「昨天」
     const d = new Date();
-    await createSchedule({ title: it.title, date: d.toISOString().slice(0, 10), platform: '', time: '', status: 'idea', note: it.note });
+    const date = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    await createSchedule({ title: it.title, date, platform: '', time: '', status: 'idea', note: it.note });
     showToast('已加入日历（今天）');
+  };
+
+  const launchArena = (it: Idea) => {
+    onLaunchArena({ nonce: Date.now(), text: it.title, url: ideaUrl(it) || undefined });
   };
 
   return (
@@ -132,7 +224,7 @@ export default function IdeasPage({ onUseTopic }: IdeasPageProps) {
       <div className="page-head">
         <div>
           <h1 className="page-title"><IconIdea size={21} /> 选题库</h1>
-          <p className="page-subtitle">攒住每一个灵感——从热点收藏或手动新增，推进到「做内容」再进日历。</p>
+          <p className="page-subtitle">攒住每一个灵感——选中好素材直接「并发赛马」多模型比稿，挑完一键进生图。</p>
         </div>
         <button className="btn btn-sm btn-primary" onClick={openNew}>+ 新建选题</button>
       </div>
@@ -157,24 +249,27 @@ export default function IdeasPage({ onUseTopic }: IdeasPageProps) {
               {byStatus[col.key].map((it) => {
                 const url = ideaUrl(it);
                 const line = statsLine(it.stats);
+                const titleKey = `${it.id}:title`;
+                const noteKey = `${it.id}:note`;
                 return (
                   <div key={it.id} className="card idea-card">
                     <div className="idea-card-actions">
                       <button className="session-act" title="编辑" onClick={() => openEdit(it)}><IconEdit size={13} /></button>
                       <button className="session-act danger" title="删除" onClick={() => remove(it)}><IconTrash size={13} /></button>
                     </div>
-                    {url ? (
-                      <a className="idea-title idea-title-link" href={url} target="_blank" rel="noreferrer" title={url}>
-                        {it.title}<IconLinkOut size={12} />
-                      </a>
-                    ) : (
-                      <div className="idea-title">{it.title}</div>
-                    )}
+                    <ClampText text={it.title} lines={4} open={expanded.has(titleKey)}
+                      className={url ? 'idea-title idea-title-link' : 'idea-title'}
+                      href={url || undefined} linkIcon={!!url}
+                      onToggle={() => toggleExpanded(titleKey)} />
                     {it.source && <span className="badge" style={{ marginTop: 6 }}>{it.source}</span>}
-                    {it.note && <div className="idea-note">{it.note}</div>}
+                    {it.note && (
+                      <ClampText text={it.note} lines={3} open={expanded.has(noteKey)}
+                        className="idea-note" onToggle={() => toggleExpanded(noteKey)} />
+                    )}
                     {line && <div className="idea-stats">{line}</div>}
                     <div className="idea-foot">
-                      <button className="idea-act" onClick={() => onUseTopic(it.title)}><IconChat size={13} /> 做内容</button>
+                      <button className="idea-act" onClick={() => launchArena(it)} style={{ fontWeight: 600, color: 'var(--accent, #2563eb)' }}><IconArena size={13} /> 并发赛马</button>
+                      <button className="idea-act" onClick={() => onUseTopic({ title: it.title, url: url || undefined, note: it.note, source: it.source })}><IconChat size={13} /> 对话做</button>
                       <button className="idea-act" onClick={() => schedule(it)}><IconCalendar size={13} /> 排期</button>
                       <button className="idea-act next" onClick={() => advance(it)} title="推进状态">
                         {COLUMNS.find((c) => c.key === NEXT[it.status])?.label} <IconChevron size={12} />
@@ -204,6 +299,9 @@ export default function IdeasPage({ onUseTopic }: IdeasPageProps) {
             <label className="field-label">来源</label>
             <input className="field" value={form.source} placeholder="如：微博热搜 / 灵感"
               onChange={(e) => setForm({ ...form, source: e.target.value })} />
+            <label className="field-label" htmlFor="idea-source-url">原始来源链接（可选）</label>
+            <input id="idea-source-url" className="field" type="url" maxLength={8192} value={form.source_url || ''} placeholder="https://…"
+              onChange={(e) => setForm({ ...form, source_url: e.target.value })} />
             <label className="field-label">状态</label>
             <div style={{ display: 'flex', gap: 7 }}>
               {COLUMNS.map((c) => (
@@ -211,6 +309,7 @@ export default function IdeasPage({ onUseTopic }: IdeasPageProps) {
                   onClick={() => setForm({ ...form, status: c.key })}>{c.label}</button>
               ))}
             </div>
+            {saveError && <p className="notice-error" role="alert">{saveError}</p>}
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 18 }}>
               <button className="btn btn-sm" onClick={() => setForm(null)}>取消</button>
               <button className="btn btn-sm btn-primary" onClick={save} disabled={!form.title.trim()}>保存</button>

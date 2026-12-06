@@ -18,6 +18,8 @@ export interface ThinkStep {
   status: string;          // running | ok | failed | ...
   dur_ms?: number | null;
   title?: string;          // 这一步在干什么（模型自己写的一句话，如「清理嵌套进程」）
+  detail?: string;         // 具体对象：命令行原文 / 文件路径 / 搜索词（ACP 底座由参数里提取）
+  result?: string;         // 这一步跑完的输出摘要（命令 stdout、文件片段），只展开时显示
 }
 
 export interface ThinkProgressProps {
@@ -138,6 +140,32 @@ const TOOL_LABEL: Record<string, string> = {
   glob: '找文件',
   grep: '搜内容',
   web_search: '联网搜索',
+  // AntiGravity(agy) 的工具名：ACP 底座下这里就是模型真实调用的动作
+  run_command: '运行命令',
+  view_file: '读文件',
+  read_file: '读文件',
+  list_dir: '列目录',
+  find_by_name: '找文件',
+  grep_search: '搜内容',
+  search_web: '联网搜索',
+  read_url_content: '抓网页',
+  write_to_file: '写文件',
+  replace_file_content: '改文件',
+  multi_replace_file_content: '改文件',
+  sed_file: '改文件',
+  notebook_edit: '改笔记',
+  notebook_execution: '跑笔记',
+  invoke_subagent: '跑子任务',
+  send_message: '发消息',
+  ask_question: '向你提问',
+  manage_task: '管理任务',
+  command_status: '查命令',
+  send_command_input: '输入命令',
+  generate_image: '生成图片',
+  capture_browser_screenshot: '网页截图',
+  open_browser_url: '打开网页',
+  execute_browser_javascript: '浏览器脚本',
+  finish: '收尾',
   web_fetch: '抓网页',
   browser: '浏览器操作',
   image: '生成图片',
@@ -173,11 +201,18 @@ function looksLikePathOrCommand(title: string): boolean {
   return false;
 }
 
+/** 工具名的人话说法（含 browser_* 这类同族前缀）。 */
+function toolLabel(name: string): string {
+  if (TOOL_LABEL[name]) return TOOL_LABEL[name];
+  if (name.startsWith('browser_')) return '浏览器操作';
+  return name;
+}
+
 /** 一步的显示名：模型写的 title → 人话工具名 → 工具原名；路径/命令一律不展示。 */
 function stepLabel(s: ThinkStep): string {
   const title = (s.title || '').trim();
   if (title && !looksLikePathOrCommand(title)) return title;
-  return TOOL_LABEL[s.name] || s.name;
+  return toolLabel(s.name);
 }
 
 /** 把步骤流水归一化（后端字段可能缺、可能不认识的状态一律降级为中性）。 */
@@ -190,7 +225,12 @@ function normalizeSteps(raw: unknown): ThinkStep[] {
     const name = typeof rec.name === 'string' && rec.name ? rec.name : 'tool';
     const id = typeof rec.id === 'string' && rec.id ? rec.id : `${name}-${out.length}`;
     const st = typeof rec.status === 'string' && rec.status ? rec.status : 'running';
-    out.push({ id, name, status: st, dur_ms: asNum(rec.dur_ms), title: typeof rec.title === 'string' ? rec.title : '' });
+    out.push({
+      id, name, status: st, dur_ms: asNum(rec.dur_ms),
+      title: typeof rec.title === 'string' ? rec.title : '',
+      detail: typeof rec.detail === 'string' ? rec.detail : '',
+      result: typeof rec.result === 'string' ? rec.result : '',
+    });
   }
   return out;
 }
@@ -200,7 +240,7 @@ function stepSummary(list: ThinkStep[]): string {
   if (!list.length) return '';
   const counts = new Map<string, number>();
   for (const s of list) {
-    const label = TOOL_LABEL[s.name] || s.name;
+    const label = toolLabel(s.name);
     counts.set(label, (counts.get(label) ?? 0) + 1);
   }
   return [...counts.entries()]
@@ -208,6 +248,22 @@ function stepSummary(list: ThinkStep[]): string {
     .slice(0, 3)
     .map(([label, n]) => `${n} 次${label}`)
     .join(' · ');
+}
+
+/** 一轮结束后落成纯文本的执行过程：每行「序号. 在干什么 · 具体对象 · 耗时」。
+ *  以前调用方直接把步骤对象 join('\n')，落盘的消息里就是一整排 `[object Object]`。 */
+export function stepLines(raw: unknown, limit = 12): string {
+  const list = normalizeSteps(raw)
+    // 旧的「活动行」伪步骤（id 以 act- 开头）是状态文案不是工具调用，不进流水
+    .filter((s) => !s.id.startsWith('act-'))
+    .slice(-limit);
+  return list.map((s, i) => {
+    const parts = [`${i + 1}. ${stepLabel(s)}`];
+    if (s.detail) parts.push(s.detail);
+    if (s.dur_ms) parts.push(`${(s.dur_ms / 1000).toFixed(1)}s`);
+    const tail = s.status === 'failed' ? '（失败）' : s.status === 'running' ? '（没跑完）' : '';
+    return parts.join(' · ') + tail;
+  }).join('\n');
 }
 
 /** 一句话之后多久没新字，就认为这句已经说完（毫秒）。导出供调用方判断。 */
@@ -271,7 +327,7 @@ export default function ThinkProgress({
   const runningStep = [...stepList].reverse().find((s) => s.status === 'running');
   const status = text ? '思考中'
     : prog ? '实时输出'
-      : runningStep ? `正在${TOOL_LABEL[runningStep.name] || runningStep.name}`
+      : runningStep ? `正在${toolLabel(runningStep.name)}`
         : stepList.length > 0 ? '已执行'
           : actText ? '工作中' : '等待模型输出…';
   // 预览 = 当前正在生成的那一句（定长、只显示最新内容），不是整段正文。
@@ -280,8 +336,10 @@ export default function ThinkProgress({
   // 而不是半句还没说完的正文；有真正的思考/输出时仍以正文为主。
   const lastStep = stepList[stepList.length - 1];
   const lastStepLabel = lastStep ? stepLabel(lastStep) : '';
+  // 带上这一步的具体对象（命令行/路径/搜索词）：只写「运行命令」等于没说清在干什么。
+  const stepDetail = lastStep?.detail ? ` · ${lastStep.detail}` : '';
   const stepPreview = lastStep
-    ? `第 ${stepList.length} 步 · ${lastStepLabel}${lastStep.status === 'running' ? '（进行中）' : ''}`
+    ? `第 ${stepList.length} 步 · ${lastStepLabel}${stepDetail}${lastStep.status === 'running' ? '（进行中）' : ''}`
     : rows[rows.length - 1] || '';
   const preview = stepPreview || (source ? lastSentencePreview(source) : '');
   // 「在做什么」的兜底：没有文本流时按工具归类给出人话统计，而不是一排裸英文名。
@@ -323,17 +381,23 @@ export default function ThinkProgress({
                   className={`tp-flow-item tp-${s.status === 'running' ? 'running'
                     : s.status === 'ok' || s.status === 'succeeded' ? 'ok' : 'failed'}`}
                 >
-                  <span className="tp-flow-idx">{i + 1}</span>
-                  <span className="tp-flow-name">{stepLabel(s)}</span>
-                  {s.title && stepLabel(s) !== s.title.trim() && (
-                    <span className="tp-flow-tier">{TOOL_LABEL[s.name] || s.name}</span>
-                  )}
-                  {s.status === 'running'
-                    ? <span className="tp-flow-badge">进行中</span>
-                    : s.status === 'ok' || s.status === 'succeeded'
-                      ? null
-                      : <span className="tp-flow-badge tp-flow-badge-bad">{s.status}</span>}
-                  {fmtDur(s.dur_ms) && <span className="tp-flow-dur">{fmtDur(s.dur_ms)}</span>}
+                  <div className="tp-flow-row">
+                    <span className="tp-flow-idx">{i + 1}</span>
+                    <span className="tp-flow-name">{stepLabel(s)}</span>
+                    {s.title && stepLabel(s) !== s.title.trim() && (
+                      <span className="tp-flow-tier">{toolLabel(s.name)}</span>
+                    )}
+                    {s.status === 'running'
+                      ? <span className="tp-flow-badge">进行中</span>
+                      : s.status === 'ok' || s.status === 'succeeded'
+                        ? null
+                        : <span className="tp-flow-badge tp-flow-badge-bad">{s.status}</span>}
+                    {fmtDur(s.dur_ms) && <span className="tp-flow-dur">{fmtDur(s.dur_ms)}</span>}
+                  </div>
+                  {/* 具体做了什么：命令原文 / 路径 / 搜索词。长内容只占一行，悬停看全文。 */}
+                  {s.detail && <div className="tp-flow-detail" title={s.detail}>{s.detail}</div>}
+                  {/* 跑完的输出摘要（stdout / 文件片段）：这才是「它拿到了什么」。 */}
+                  {s.result && <div className="tp-flow-result">{s.result}</div>}
                 </li>
               ))}
             </ol>

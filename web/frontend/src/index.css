@@ -1,2 +1,15 @@
+/* 字体打包在本地（node_modules 里的 @fontsource-variable），不走 fonts.googleapis.com
+   —— 那条在国内网络下是超时的，以前的设计字体一次都没真正加载成功过。 */
+@import '@fontsource-variable/manrope';
+@import '@fontsource-variable/noto-sans-sc';
+@import '@fontsource-variable/noto-serif-sc';
+
+@import '../../static/dropdown.css';
 @import './styles/index.css';
 @import './styles/theme.css';
+/* 「玻璃」主题（iOS Liquid Glass 风格）。删掉这一行即可还原；也可换成 creator.css（创作者）或 kami.css（纸）。 */
+@import './styles/glass.css';
+/* 玻璃主题 · 其余页面（选题库、内容库、技能库、账号、画像、热点、日历、发布、拆解、设置） */
+@import './styles/glass-pages.css';
+/* 液态折射层：配合 web/static/liquid-glass.js，只在 Chrome / Edge 生效 */
+@import './styles/liquid.css';

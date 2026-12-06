@@ -2,7 +2,10 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ChatMessage, ThinkStep } from '../lib/store';
 import { renderMarkdown } from '../lib/sanitize';
 import { linkifyOutputs, externalizeMediaLinks, rewriteLocalLinks } from '../lib/linkifyOutputs';
-import { IconCopy, IconCheck, IconRetry, IconEdit } from './icons';
+import { IconCopy, IconCheck, IconRetry, IconEdit, IconFile, IconIdea } from './icons';
+import { mediaUrl } from '../lib/api';
+import type { UploadedFile } from '../lib/api';
+import { fmtNum, fmtDur } from '../lib/breakdown';
 import { extractArtifacts } from '../lib/artifacts';
 import ArtifactGallery from './ArtifactGallery';
 import ThinkProgress from './ThinkProgress';
@@ -14,6 +17,7 @@ export interface BubbleActions {
   // 保存编辑后的文本并重发：返回 true 表示已受理（退出编辑态），false 表示未受理
   //（例如父层弹确认被用户取消）——此时留在编辑态，草稿不丢。
   onEditSave?: (text: string) => boolean;
+  onSaveIdea?: () => void; // 爆款拆解回复一键存入选题库
   canModify: boolean;      // 流式中禁用 retry / edit
 }
 
@@ -34,22 +38,63 @@ interface MessageBubbleProps {
 
 function ActionBar({ actions, onEdit }: { actions: BubbleActions; onEdit?: () => void }) {
   const [copied, setCopied] = useState(false);
+  const [savedIdea, setSavedIdea] = useState(false);
   const copy = () => {
     actions.onCopy();
     setCopied(true);
     setTimeout(() => setCopied(false), 1200);
+  };
+  const saveIdea = () => {
+    if (!actions.onSaveIdea || savedIdea) return;
+    actions.onSaveIdea();
+    setSavedIdea(true);
+    setTimeout(() => setSavedIdea(false), 1600);
   };
   return (
     <div className="msg-actions">
       <button className="msg-action" onClick={copy} title="复制">
         {copied ? <IconCheck size={14} /> : <IconCopy size={14} />}<span>{copied ? '已复制' : '复制'}</span>
       </button>
+      {actions.onSaveIdea && (
+        <button className="msg-action" onClick={saveIdea} title="存入选题库">
+          {savedIdea ? <IconCheck size={14} /> : <IconIdea size={14} />}
+          <span>{savedIdea ? '已存选题' : '存入选题库'}</span>
+        </button>
+      )}
       {onEdit && actions.canModify && (
         <button className="msg-action" onClick={onEdit} title="编辑并重新发送"><IconEdit size={14} /><span>编辑</span></button>
       )}
       {actions.onRetry && actions.canModify && (
         <button className="msg-action" onClick={actions.onRetry} title="重新生成"><IconRetry size={14} /><span>重试</span></button>
       )}
+    </div>
+  );
+}
+
+const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|bmp|svg|avif)$/i;
+
+/**
+ * 用户消息里的附件：图片出缩略图，文档出文件名芯片，点开新标签看/下载原件。
+ * 附件路径是 outputs/_inbox/ 下的相对路径，交给 /api/media 直出。
+ */
+function AttachmentList({ items }: { items: UploadedFile[] }) {
+  if (!items.length) return null;
+  return (
+    <div className="msg-attachments">
+      {items.map((a) => (
+        IMAGE_EXT_RE.test(a.name) ? (
+          <a key={a.id} className="msg-attach-img" href={mediaUrl(a.path)}
+            target="_blank" rel="noreferrer" title={a.name}>
+            <img src={mediaUrl(a.path)} alt={a.name} loading="lazy" />
+          </a>
+        ) : (
+          <a key={a.id} className="msg-attach-file" href={mediaUrl(a.path)}
+            target="_blank" rel="noreferrer" title={a.name}>
+            <IconFile size={13} />
+            <span className="msg-attach-name">{a.name}</span>
+          </a>
+        )
+      ))}
     </div>
   );
 }
@@ -144,14 +189,58 @@ function UserBubble({ message, actions }: { message: ChatMessage; actions?: Bubb
     );
   }
 
+  const meta = message.breakdownMeta;
+  const statBits = meta?.stats
+    ? [
+        meta.stats.likes != null ? `赞 ${fmtNum(meta.stats.likes)}` : '',
+        meta.stats.comments != null ? `评 ${fmtNum(meta.stats.comments)}` : '',
+        meta.stats.collects != null ? `藏 ${fmtNum(meta.stats.collects)}` : '',
+        meta.stats.shares != null ? `转 ${fmtNum(meta.stats.shares)}` : '',
+      ].filter(Boolean)
+    : [];
+
   return (
     <div className="message-row user">
       <div className="msg-col user">
-        <div className="message-bubble user">{message.content}</div>
+        <AttachmentList items={message.attachments || []} />
+        {message.content.trim() && <div className="message-bubble user">{message.content}</div>}
+        {meta && (
+          <div className="msg-breakdown-meta">
+            <div className="msg-breakdown-row">
+              {meta.transcriptSource && (
+                <span className="msg-bd-tag">
+                  {meta.transcriptSource === 'douyin-open-cli' ? '官方 CLI 免费口播' : '本地转录口播'}
+                </span>
+              )}
+              {meta.watchVideo && <span className="msg-bd-tag">原片画面</span>}
+              {meta.author && <span>作者：{meta.author}</span>}
+              {meta.duration ? <span>{fmtDur(meta.duration)}</span> : null}
+              {statBits.map((b) => <span key={b}>{b}</span>)}
+              {meta.commentsCount ? <span>热评 {meta.commentsCount} 条</span> : null}
+            </div>
+            {meta.transcript && (
+              <details className="msg-transcript-details">
+                <summary>查看口播原文（{meta.transcript.length} 字）</summary>
+                <pre className="msg-transcript-pre">{meta.transcript}</pre>
+              </details>
+            )}
+          </div>
+        )}
         {actions && <ActionBar actions={actions} onEdit={canEdit ? beginEdit : undefined} />}
       </div>
     </div>
   );
+}
+
+/**
+ * 正文指纹（djb2），给对话里内联的产物图当缓存版本号。
+ * 同一条消息稳定 → 不会反复重下；新的一轮回复换了正文就换指纹 → 重新拉图，
+ * 否则重画过的同名图会一直显示浏览器缓存里的旧版。
+ */
+function contentFingerprint(text: string): string {
+  let hash = 5381;
+  for (let i = 0; i < text.length; i += 1) hash = ((hash * 33) ^ text.charCodeAt(i)) >>> 0;
+  return `m${hash.toString(36)}`;
 }
 
 export default function MessageBubble({ message, isStreaming, thinking, progress, activity, stillWorking, startedAt, thinkingTotal, lastChunkAt, steps, actions }: MessageBubbleProps) {
@@ -161,7 +250,9 @@ export default function MessageBubble({ message, isStreaming, thinking, progress
     // 流式中不转换：路径/围栏代码块可能被 SSE token 从中间切开（扩展名没收全会被
     // 误判成目录、未闭合的 ``` 会误伤命令示例里的 outputs/），转换只在流式结束后
     // 对完整正文做一次，避免闪烁成错误链接再跳变。
-    const body = isStreaming ? message.content : linkifyOutputs(message.content);
+    const body = isStreaming
+      ? message.content
+      : linkifyOutputs(message.content, contentFingerprint(message.content));
     // rewriteLocalLinks：兜底把残留的本地绝对路径 href/src 改成站内地址，
     // 否则点开是 7860 的 {"detail":"Not Found"}（路径被当成站点相对路径）。
     const html = externalizeMediaLinks(rewriteLocalLinks(renderMarkdown(body)));
@@ -169,10 +260,10 @@ export default function MessageBubble({ message, isStreaming, thinking, progress
   }, [message.content, message.role, isStreaming]);
 
   // ---- 用户消息 ----
+  // 附件在气泡上方以缩略图/文件名展示；纯附件（没写文字）的一轮也要显示，
+  // 否则用户发完图在对话里什么都看不到，无从判断上传有没有成功。
   if (message.role === 'user') {
-    // Attachment-only turns are intentionally invisible; the structured refs
-    // remain in session state for retry but never leak paths into the chat UI.
-    if (!message.content.trim()) return null;
+    if (!message.content.trim() && !message.attachments?.length) return null;
     return <UserBubble message={message} actions={actions} />;
   }
 

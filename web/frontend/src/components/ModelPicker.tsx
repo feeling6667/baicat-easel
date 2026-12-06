@@ -6,31 +6,24 @@ import { IconModel, IconCaretDown, IconCheck, IconSearch, IconRefresh } from './
 /**
  * 模型选择器：在对话输入框下方选「这一轮/以后用哪个模型」。
  *
- * - 清单来自 magpie 本地中转的 /v1/models（后端缓存 60 秒）
- * - 选中即写后端 .env（重启不丢），并即时对后续每一轮生效
- * - disabled=true（流式中）时只看不可改
+ * 两组并列（【本机补丁 2026-10-24 第二版】）：
+ *   - 反重力（自带）：走 ACP 底座，engine=acp
+ *   - 中转（OpenClaw）：走本地 magpie 网关，engine=openclaw
+ * 选哪一组，后端就把底座切到那套引擎。切换几秒完成，上下文不跨引擎。
  */
 interface ModelPickerProps {
   value: string;                       // 当前选中的模型 id（空 = 用默认）
   onChange: (modelId: string) => void;
+  onCurrentModelChange?: (model: ModelOption | null) => void;
   disabled?: boolean;
 }
 
-/** 把模型 id 按「供应商」分组，供下拉分节显示。 */
-function groupModels(models: ModelOption[]): { group: string; items: ModelOption[] }[] {
-  const map = new Map<string, ModelOption[]>();
-  for (const m of models) {
-    const g = m.id.split('/')[0] || '其它';
-    if (!map.has(g)) map.set(g, []);
-    map.get(g)!.push(m);
-  }
-  return [...map.entries()]
-    .map(([group, items]) => ({ group, items }))
-    .sort((a, b) => a.group.localeCompare(b.group));
-}
-
-/** 供应商的中文友好名。 */
+/** 固定分组顺序：反重力在前，中转在后。 */
+const GROUP_ORDER = ['antigravity', 'magpie'];
 const GROUP_LABEL: Record<string, string> = {
+  antigravity: '反重力（自带）',
+  magpie: '中转（OpenClaw）',
+  native: '反重力（自带）',
   clinepass: 'ClinePass',
   jiyuan: '基元',
   jiyuan2: '基元 2 号',
@@ -38,21 +31,54 @@ const GROUP_LABEL: Record<string, string> = {
   openai: 'OpenAI 兼容',
 };
 
-export default function ModelPicker({ value, onChange, disabled }: ModelPickerProps) {
+const ENGINE_LABEL: Record<string, string> = {
+  acp: '反重力',
+  openclaw: 'OpenClaw（中转）',
+};
+
+function groupModels(models: ModelOption[]): { group: string; items: ModelOption[] }[] {
+  const map = new Map<string, ModelOption[]>();
+  for (const m of models) {
+    const g = m.group || 'magpie';
+    if (!map.has(g)) map.set(g, []);
+    map.get(g)!.push(m);
+  }
+  const rank = (g: string) => {
+    const i = GROUP_ORDER.indexOf(g);
+    return i < 0 ? GROUP_ORDER.length : i;
+  };
+  return [...map.entries()]
+    .map(([group, items]) => ({ group, items }))
+    .sort((a, b) => rank(a.group) - rank(b.group) || a.group.localeCompare(b.group));
+}
+
+export default function ModelPicker({ value, onChange, onCurrentModelChange, disabled }: ModelPickerProps) {
   const [open, setOpen] = useState(false);
   const [models, setModels] = useState<ModelOption[]>([]);
+  const [engine, setEngine] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState('');
   const [saving, setSaving] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
+  const noticeTimer = useRef<number | null>(null);
+  const onCurrentRef = useRef(onCurrentModelChange);
+  onCurrentRef.current = onCurrentModelChange;
+
+  const flash = (text: string) => {
+    setNotice(text);
+    if (noticeTimer.current) window.clearTimeout(noticeTimer.current);
+    noticeTimer.current = window.setTimeout(() => setNotice(null), 4000);
+  };
 
   const load = async (refresh = false) => {
     setLoading(true);
     try {
       const r = await fetchModels(refresh);
       setModels(r.models);
+      setEngine(r.engine || r.provider || '');
       setError(r.error);
     } catch (e) {
       setError((e as Error).message || '拉取模型列表失败');
@@ -62,7 +88,10 @@ export default function ModelPicker({ value, onChange, disabled }: ModelPickerPr
   };
 
   // 首次挂载拉一次（不必等用户点开，好让按钮上直接显示当前模型名）
-  useEffect(() => { void load(false); }, []);
+  useEffect(() => {
+    void load(false);
+    return () => { if (noticeTimer.current) window.clearTimeout(noticeTimer.current); };
+  }, []);
 
   // 点外面 / 按 Esc 关闭
   useEffect(() => {
@@ -82,7 +111,13 @@ export default function ModelPicker({ value, onChange, disabled }: ModelPickerPr
   useEffect(() => { if (open) setTimeout(() => searchRef.current?.focus(), 30); }, [open]);
 
   const current = models.find((m) => m.id === value);
-  const buttonLabel = current?.label || (value ? value.split('/').pop() || value : '默认模型');
+  const fallback = models.find((m) => m.default);
+  useEffect(() => {
+    if (!models.length) return;
+    onCurrentRef.current?.(current || fallback || models[0] || null);
+  }, [models, value, current, fallback]);
+  const buttonLabel = current?.label
+    || (value ? value.split('/').pop() || value : (fallback ? fallback.label : '默认模型'));
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -96,8 +131,14 @@ export default function ModelPicker({ value, onChange, disabled }: ModelPickerPr
     setOpen(false);
     setSaving(true);
     try {
-      await selectModel(m ? m.id : '');
+      const target = m?.engine || engine;
+      const res = await selectModel(m ? m.id : '', m?.engine);
       onChange(m ? m.id : '');
+      const next = res.engine || target || '';
+      setEngine(next);
+      if (m && next && next !== engine) {
+        flash(`已切到${ENGINE_LABEL[next] || next}，下一轮对话生效；这段对话会一起带过去`);
+      }
     } catch (e) {
       setError((e as Error).message || '保存失败');
     } finally {
@@ -119,6 +160,8 @@ export default function ModelPicker({ value, onChange, disabled }: ModelPickerPr
         <IconCaretDown size={12} className="model-picker-caret" />
       </button>
 
+      {notice && <div className="model-picker-toast">{notice}</div>}
+
       {open && (
         <div className="model-picker-pop" role="dialog">
           <div className="model-picker-head">
@@ -126,7 +169,7 @@ export default function ModelPicker({ value, onChange, disabled }: ModelPickerPr
             <input
               ref={searchRef}
               className="model-picker-search"
-              placeholder="搜模型…（如 kimi / cline / auto）"
+              placeholder="搜模型…（如 argon / claude / deepseek）"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
             />
@@ -143,22 +186,24 @@ export default function ModelPicker({ value, onChange, disabled }: ModelPickerPr
 
             {!loading && error && (
               <div className="model-picker-note err">
-                连不上中转（{error}）<br />
-                请确认 magpie 已启动，然后点右上角刷新。
+                {error}<br />点右上角刷新重试。
               </div>
             )}
 
-            {!loading && !error && models.length === 0 && (
-              <div className="model-picker-note">中转没有返回任何模型。</div>
+            {!loading && models.length === 0 && (
+              <div className="model-picker-note">没有拿到任何模型。</div>
             )}
 
-            {!loading && !error && filtered.length === 0 && models.length > 0 && (
+            {!loading && filtered.length === 0 && models.length > 0 && (
               <div className="model-picker-note">没匹配到「{query}」。</div>
             )}
 
-            {!loading && !error && sections.map((sec) => (
+            {!loading && sections.map((sec) => (
               <div className="model-picker-group" key={sec.group}>
-                <div className="model-picker-group-title">{GROUP_LABEL[sec.group] || sec.group}</div>
+                <div className="model-picker-group-title">
+                  {GROUP_LABEL[sec.group] || sec.group}
+                  {sec.items[0]?.engine === engine && <span className="model-picker-group-tag">当前引擎</span>}
+                </div>
                 {sec.items.map((m) => (
                   <button
                     type="button"
@@ -173,6 +218,10 @@ export default function ModelPicker({ value, onChange, disabled }: ModelPickerPr
                 ))}
               </div>
             ))}
+          </div>
+
+          <div className="model-picker-foot">
+            两套模型只能同时用一个引擎；换引擎会新开一段原生会话，这段对话的内容会一起带过去。
           </div>
 
           {value && (

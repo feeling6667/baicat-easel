@@ -28,6 +28,7 @@ import urllib.request
 import uuid
 import zipfile
 from contextlib import asynccontextmanager
+from dataclasses import asdict
 import ipaddress
 from pathlib import Path
 
@@ -35,8 +36,8 @@ from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Request
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.background import BackgroundTask
 from starlette.middleware.trustedhost import TrustedHostMiddleware
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
-from pydantic import BaseModel, Field, StrictBool
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from pydantic import BaseModel, Field, StrictBool, StrictInt, field_validator
 from sse_starlette.sse import EventSourceResponse
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -51,18 +52,22 @@ from easel.openclaw_cmd import openclaw_base_cmd
 from easel.persona import (load_profile_text, persona_prefix, chat_turn_message,
                            profile_exists, valid_persona_name, _FILE_ORDER)
 from easel.timeouts import TIMEOUT_CHAT, TIMEOUT_DIRECT, TIMEOUT_PRODUCE
+from easel.manual_publish import build_package, publishing_mode
 from easel.direct_api import (DirectAPIError, SYSTEM_PROMPT, api_config, api_mode,
                               history_path, read_settings, stream_chat)
+from easel.chat_runs import DirectChatRun, durable_call
+from easel.run_store import RunConflict, RunStore, UnsupportedSchema
 from easel import harnesses
 from easel.harnesses import store as harness_store
 from easel.harnesses.base import HarnessError, RunRequest
 try:
     from easel.gateway_questions import (
-        GatewayClient, GatewayQuestionError, GatewayUnsupportedError,
+        GatewayClient, GatewayQuestionError, GatewayQuestionClosedError, GatewayUnsupportedError,
         question_bridge_supported)
 except Exception:  # 兼容缺失依赖：问答题桥接降级为关闭
     GatewayClient = None  # type: ignore
     GatewayQuestionError = None  # type: ignore
+    GatewayQuestionClosedError = None  # type: ignore
     GatewayUnsupportedError = None  # type: ignore
     question_bridge_supported = None  # type: ignore
 
@@ -81,9 +86,98 @@ def _qbridge_warn_once(key: str, message: str) -> None:
     _QBRIDGE_WARNED.add(key)
     print(message, file=sys.stderr, flush=True)
 
+
+def _gateway_question_timing(question: dict) -> dict:
+    return {key: value for key in ("createdAtMs", "expiresAtMs")
+            if isinstance(value := question.get(key), (int, float))
+            and not isinstance(value, bool) and 0 <= value <= 9_007_199_254_740_991}
+
+
+def _gateway_question_state(question: dict | None) -> dict:
+    if question is None:
+        return {"status": "not_found"}
+    status = question.get("status")
+    if status not in {"pending", "answered", "resolved", "cancelled", "expired", "closed"}:
+        status = "unknown"
+    return {"status": status, **_gateway_question_timing(question)}
+
+
+def _poll_gateway_questions(sk: str, proc, emit, stop: threading.Event) -> None:
+    global _QBRIDGE_DISABLED
+    if _QBRIDGE_DISABLED or GatewayClient is None:
+        return
+    if question_bridge_supported is not None and not question_bridge_supported():
+        _QBRIDGE_DISABLED = True
+        _qbridge_warn_once(
+            "unsupported", "[question-bridge] 当前 OpenClaw 版本无 question RPC（需 2026.9.x+），"
+            "已跳过 ask_user 选项卡片桥接，改用文字问答。")
+        return
+    client = None
+    pushed: set[str] = set()
+    pending: set[str] = set()
+    final_check = False
+    try:
+        try:
+            client = GatewayClient()
+            client.connect()
+        except Exception:
+            _QBRIDGE_DISABLED = True
+            _qbridge_warn_once(
+                "connect", "[question-bridge] connect gateway failed，已停用桥接（本进程），"
+                "ask_user 改用文字问答。")
+            return
+        while True:
+            try:
+                items = client.list_questions(session_key=f"agent:main:{sk}", status="pending")
+            except GatewayUnsupportedError:
+                _QBRIDGE_DISABLED = True
+                _qbridge_warn_once(
+                    "unsupported", "[question-bridge] 当前 OpenClaw 版本无 question RPC，"
+                    "已停用 ask_user 选项卡片桥接（需 2026.9.x+）。")
+                return
+            except Exception:
+                if proc.poll() is not None or stop.wait(2):
+                    return
+                continue
+            current = {item["id"] for item in items if item.get("id")}
+            for identifier in sorted(pending - current):
+                try:
+                    status = _gateway_question_state(client.get_question(identifier))["status"]
+                except GatewayQuestionClosedError as error:
+                    status = error.status
+                except GatewayUnsupportedError:
+                    status = "closed"
+                except Exception:
+                    current.add(identifier)
+                    continue
+                if status in ("pending", "unknown"):
+                    current.add(identifier)
+                    continue
+                emit("question_closed", json.dumps({"id": identifier, "status": status}))
+            for item in items:
+                identifier = item.get("id")
+                if identifier and identifier not in pushed:
+                    pushed.add(identifier)
+                    emit("question", json.dumps({
+                        "id": identifier, "questions": item.get("questions", []),
+                        "expiresAtMs": None, **_gateway_question_timing(item),
+                    }, ensure_ascii=False))
+            pending = current
+            if proc.poll() is not None or stop.is_set():
+                if pending and not final_check:
+                    final_check = True
+                    continue
+                return
+            stop.wait(2)
+    finally:
+        if client is not None:
+            client.close()
+
 PROFILES_DIR = PROJECT_ROOT / "profiles"
 SKILLS_DIR = PROJECT_ROOT / "skills"
 OUTPUTS_DIR = PROJECT_ROOT / "outputs"
+# 缩略图缓存：文件名=内容(路径+mtime+尺寸+宽度)的哈希，换内容/换宽度就是新文件，不用管失效。
+THUMBS_DIR = OUTPUTS_DIR / "_thumbs"
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 REACT_DIR = Path(__file__).resolve().parent / "frontend" / "dist"
@@ -133,7 +227,6 @@ def _env_early(key: str, default: str = "") -> str:
     return default
 
 
-THINKING_LEVEL = (_env_early("EASEL_THINKING_LEVEL", "").strip() or "medium")
 
 # ---------------------------------------------------------------------------
 # 【本机补丁 2026-10-12】对话页「选模型」下拉的落点
@@ -233,6 +326,33 @@ def _fetch_magpie_models(force: bool = False) -> tuple[list[dict], str | None]:
     _MAGPIE_MODEL_CACHE.update({"at": now, "models": models, "error": error})
     return list(models), error
 
+def _thinking_level_setting() -> str:
+    """思考档位：进程环境优先，其次项目根 .env。
+
+    THINKING_LEVEL 在模块导入时求值，而 .env 并不会被注入 os.environ（app 内部按需解析），
+    所以此前在 .env 里写 EASEL_THINKING_LEVEL 完全无效。对只支持特定档位的模型
+    （如 glm-5.3 仅 off/ultra）会直接报 `Thinking level "medium" is not supported` 导致对话无法开始。
+    """
+    env_val = os.environ.get("EASEL_THINKING_LEVEL", "").strip()
+    if env_val:
+        return env_val
+    try:
+        env_file = Path(__file__).resolve().parent.parent / ".env"
+        file_value = ""
+        for line in env_file.read_text(encoding="utf-8-sig").splitlines():
+            s = line.strip()
+            if s and not s.startswith("#") and "=" in s:
+                k, _, v = s.partition("=")
+                if k.strip() == "EASEL_THINKING_LEVEL":
+                    file_value = v.strip().strip("\"'")
+        if file_value:
+            return file_value
+    except (OSError, UnicodeError):
+        pass
+    return "medium"
+
+
+THINKING_LEVEL = _thinking_level_setting()
 
 # gateway 进程把原始事件流（token/thinking/收尾）写到的**单个共享文件**。
 # ⚠️【本机结论 2026-10-13】只有 `gateway run` 会写这个文件（openclaw 源码 run-*.mjs:1724
@@ -343,12 +463,16 @@ def _heal_openclaw_session(sk: str) -> None:
 # 制作层/直接执行层/chat 超时统一走 easel/timeouts.py（CLI/Web/skill 三入口单一真相源）
 
 SHARED_SCRIPTS = PROJECT_ROOT / "skills" / "shared" / "scripts"
+# 头条发布脚本是自带 SKILL 的专用 publisher（与 xhs/douyin 同款），不在 shared/scripts 下。
+TOUTIAO_SCRIPTS = PROJECT_ROOT / "skills" / "builtin" / "skill-toutiao-publisher" / "scripts"
 if str(SHARED_SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SHARED_SCRIPTS))
 
 from model_registry import model_group
 
 BROWSER_PROFILES = Path.home() / ".easel-browser-profiles"
+
+
 LOGIN_DIR = OUTPUTS_DIR / "_login"
 PUBLISH_DIR = OUTPUTS_DIR / "_publish"   # 异步发布的状态/验证码文件（抖音发布可能触发短信墙）
 PROFILE_BUILD_DIR = OUTPUTS_DIR / "_profile_build"   # 异步画像构建的状态文件（避免长请求被代理超时）
@@ -361,7 +485,9 @@ LOGIN_PROCESSES: dict[str, subprocess.Popen] = {}
 
 # whoami 真校验（起 headless 浏览器，数秒）的进程内缓存：避免账号页 + 工作台重复起浏览器。
 WHOAMI_TTL = 600  # 秒
+WHOAMI_FAILURE_TTL = 120  # 秒——校验失败（风控/超时）的短缓存，防止前端开页反复起浏览器触发 IP 风控
 _WHOAMI_CACHE: dict[str, tuple[float, dict]] = {}
+_WHOAMI_FAILURES: dict[str, tuple[float, bytes | None, bool, int, str]] = {}
 _WHOAMI_LOCK = threading.Lock()
 _WHOAMI_TASKS: dict[str, asyncio.Task] = {}
 _LOGIN_START_LOCKS: dict[str, asyncio.Lock] = {}
@@ -371,8 +497,16 @@ LOGIN_RUNNERS: dict[str, dict] = {
     "kuaishou": {"name": "快手", "backend": "web", "wp": "kuaishou", "profile": "KuaishouProfile"},
     "weixin-channels": {"name": "微信视频号", "backend": "web", "wp": "weixin-channels", "profile": "ChannelsProfile"},
     "zhihu": {"name": "知乎", "backend": "web", "wp": "zhihu", "profile": "ZhihuProfile"},
+    "juejin": {"name": "掘金", "backend": "web", "wp": "juejin", "profile": "JuejinProfile"},
+    # X 无扫码登录 → login_window：登录时弹有头浏览器窗口由用户手动完成
+    # （web_publisher login-qr --headed 窗口模式，状态走 window_login）；国际站需外网代理
+    # （web_publisher 按 needs_proxy 读 EASEL_PROXY/https_proxy，未配则回退系统代理）。
+    "twitter-x": {"name": "推特 X", "backend": "web", "wp": "twitter-x",
+                  "profile": "TwitterXProfile", "login_window": True},
     "bilibili": {"name": "B站", "backend": "biliup"},
     "douyin": {"name": "抖音", "backend": "douyin", "profile": "DouyinProfile"},
+    # 今日头条：自带专用 publisher（skill-toutiao-publisher），backend=='toutiao' 在各处分派。
+    "toutiao": {"name": "今日头条", "backend": "toutiao", "profile": "ToutiaoProfile"},
     # 微信公众号：扫码登录后台会话（发布+数据都走它），backend=='wechat-oa' 在各处单独分支处理。
     "wechat-oa": {"name": "微信公众号", "backend": "wechat-oa"},
 }
@@ -548,6 +682,20 @@ SKILL_API_REQUIREMENTS: dict[str, dict] = {
             },
         ],
     },
+    # 海外选题情报（Weir API）：X / Reddit 公开数据，一个 key 通用，按返回条数计费。
+    # 走 skills/shared/scripts/weir_intel.py；key 只从 .env 的 WEIR_API_KEY 读。
+    "skill-overseas-intel": {
+        "label": "海外选题情报（Weir API：X / Reddit，按条计费）",
+        "providers": [
+            {
+                "id": "weir",
+                "name": "Weir（X 搜索/账号、Reddit 搜索/评论/社区、定时监控）",
+                "keys": [
+                    _k("WEIR_API_KEY", "Weir API Key（weirapp.io/dashboard/keys 生成，只显示一次；每月有免费额度）"),
+                ],
+            },
+        ],
+    },
     # 论文解读：MinerU 与生图均为可选（缺 MinerU 用 pdfplumber 兜底、缺生图用信息图/图表）。
     # 全 key 可选 → 不误报感叹号；但仍进注册表以便就地填 MINERU_API_TOKEN（无其它叶子 skill 承载它）。
     "paper-explainer": {
@@ -573,6 +721,7 @@ _ENV_ALLOWLIST: set[str] = {
     "EASEL_DIRECT_API_BASE_URL", "EASEL_DIRECT_API_KEY", "EASEL_DIRECT_API_MODEL",
     # 【本机补丁 2026-10-12】对话页模型下拉写的三个键（不加进来 _write_env 会拒写）
     "EASEL_AGENT_MODEL", "EASEL_MAGPIE_BASE_URL", "EASEL_MAGPIE_API_KEY",
+    "EASEL_PROXY",   # 设置页「网络代理」持久化（_write_env 支持空串删行=清除）
 }
 for _spec in SKILL_API_REQUIREMENTS.values():
     for _key in _spec.get("settings", []):
@@ -592,11 +741,40 @@ IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg"}
 VIDEO_EXTS = {".mp4", ".mov", ".webm", ".m4v"}
 AUDIO_EXTS = {".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac"}
 
+def _heal_stale_turns() -> None:
+    """启动时收拾上一个进程留下的「running」快照。
+
+    重启/被杀时收尾代码来不及跑，快照会一直写着「工作中」，界面就永远显示在跑。
+    这里统一改成「已中断」并说清原因，用户看到的是一条明确的结论而不是死等。
+    """
+    try:
+        files = list(SESSIONS_DIR.glob("web_*.json"))
+    except OSError:
+        return
+    for path in files:
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(record, dict) or record.get("status") != "running":
+            continue
+        record["status"] = "done"
+        record["clean_end"] = False
+        record["stop_reason"] = "server_restart"
+        record["text"] = (record.get("text") or "") + (
+            "\n\n⏸️ 这一轮在服务重启时被中断，没留下结果。重新发送那条消息就能接着做。")
+        try:
+            path.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+        except OSError:
+            pass
+
+
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
     """应用生命周期：关机时回收公众号扫码进程（替代已弃用的 on_event）。"""
     global _HARNESS_LOOP
     _HARNESS_LOOP = asyncio.get_running_loop()
+    _heal_stale_turns()
     yield
     tasks = list(_HARNESS_TASKS)
     for task in tasks:
@@ -604,6 +782,7 @@ async def _lifespan(_app: FastAPI):
     if tasks:
         await asyncio.gather(*tasks, return_exceptions=True)
     from easel.harnesses.rpc import close_sessions
+    await _CODEX_LOGIN.close()
     await close_sessions()
     _HARNESS_LOOP = None
     _stop_mp_login_on_shutdown()
@@ -622,7 +801,23 @@ _LOCAL_PORTS = _local_ports(os.environ.get('EASEL_PORT', ''))
 _LOCAL_ORIGINS = [f'http://{host}:{port}'
                   for host in ('127.0.0.1', 'localhost') for port in _LOCAL_PORTS]
 _LOCAL_ORIGINS += [o.strip() for o in os.environ.get('EASEL_EXTRA_ORIGINS', '').split(',') if o.strip()]
-_EXTRA_HOSTS = [h.strip() for h in os.environ.get('EASEL_EXTRA_HOSTS', '').split(',') if h.strip()]
+# starlette 的 TrustedHostMiddleware 按「去端口后的主机名」比对 Host 头，条目里带 ":端口"
+# 会永不匹配、反代域名一律 400 且无提示。这里顺手剥掉端口，允许按 URL 习惯写完整 host:port。
+def _normalize_extra_hosts(value: str) -> list[str]:
+    hosts = []
+    for entry in value.split(','):
+        host = entry.strip()
+        if not host:
+            continue
+        if host.count(':') == 1:
+            name, port = host.rsplit(':', 1)
+            if name and port.isascii() and port.isdecimal() and 0 < int(port) <= 65535:
+                host = name
+        hosts.append(host)
+    return hosts
+
+
+_EXTRA_HOSTS = _normalize_extra_hosts(os.environ.get('EASEL_EXTRA_HOSTS', ''))
 
 # VSCode/code-server 等远程开发环境常通过 VSCODE_PROXY_URI 这个反代域名访问 Easel
 # （真实连接仍是本机回环，代理在同一台机器上转发）；不识别这个域名会让通过代理
@@ -776,6 +971,7 @@ def get_skills() -> list[dict]:
     env = _read_env()
     result = []
     sd = SKILLS_DIR / 'builtin'
+    from easel import skill_modules
     if sd.is_dir():
         for d in sorted(sd.iterdir()):
             if d.is_dir() and (d / 'SKILL.md').is_file():
@@ -787,6 +983,9 @@ def get_skills() -> list[dict]:
                     'layer': layer,
                     'needsApi': needs_api,
                     'apiConfigured': _skill_api_configured(d.name, env) if needs_api else True,
+                    # 模块开关：前端据此灰掉卡片，也让你一眼看出它属于哪条线
+                    'modules': skill_modules.modules_of(d.name),
+                    'enabled': skill_modules.skill_enabled(d.name),
                 })
     return result
 
@@ -802,13 +1001,21 @@ def clean_agent_output(raw: str) -> str:
     return '\n'.join(lines).strip()
 
 
+def _easel_proxy() -> str:
+    """EASEL_PROXY 解析链：进程环境变量优先，其次 .env（设置页「网络代理」持久化项）。
+    返回 '' 表示未配置。设置页保存后无需重启——每次起子进程都重新解析。"""
+    from easel.runtime_env import proxy_environment
+    return proxy_environment(dict(os.environ), '', env_file=ENV_FILE).get('EASEL_PROXY', '').strip()
+
+
 def _proxy_env() -> dict[str, str]:
     """返回带外网代理的环境变量（保护内网直连）。"""
-    env = os.environ.copy()
+    from easel.runtime_env import proxy_environment
+
+    env = proxy_environment(dict(os.environ),
+                            'localhost,127.0.0.1,10.*,*.xiaohongshu.com,*.devops.xiaohongshu.com,*.douyin.com,*.kuaishou.com,*.zhihu.com,*.bilibili.com,*.weixin.qq.com,*.qq.com',
+                            env_file=ENV_FILE)
     env.setdefault('EASEL_ROOT', str(PROJECT_ROOT))
-    env.setdefault('http_proxy', os.environ.get('EASEL_PROXY', ''))
-    env.setdefault('https_proxy', os.environ.get('EASEL_PROXY', ''))
-    env.setdefault('no_proxy', 'localhost,127.0.0.1,10.*,*.xiaohongshu.com,*.devops.xiaohongshu.com,*.douyin.com,*.kuaishou.com,*.zhihu.com,*.bilibili.com,*.weixin.qq.com,*.qq.com')
     return env
 
 
@@ -1017,7 +1224,95 @@ def _harness_settings() -> dict:
         raise HTTPException(409, str(error)) from error
 
 
-def _chat_backend(session_id: str | None) -> str:
+# ---- 换引擎时的对话交接 ----
+# 原生会话不能跨引擎续接：反重力的历史在 agy 里，中转的在 OpenClaw transcript 里。
+# 以前用户从下拉里挑了另一家的模型，下一轮直接 409「请新建会话」，等于逼人开新窗口。
+# 现在改成：把这段对话最近几轮压成一段文字放进交接文件，下一轮开头一起发过去；
+# 新引擎虽然从零开会话，但知道前面聊过什么，用户感觉是接着聊。
+def _handoff_path(session_id: str) -> Path:
+    digest = hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:20]
+    return SESSIONS_DIR / "handoff" / f"{digest}.md"
+
+
+def _ui_transcript(session_id: str, current: str = "", limit: int = 24,
+                   per_message: int = 1200) -> str:
+    """从「手机电脑共用」的对话记录里取最近几轮，压成一段可读的文字。"""
+    try:
+        data = json.loads(UI_SESSIONS_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    rows = data.get("sessions") if isinstance(data, dict) else None
+    row = next((item for item in (rows or [])
+                if isinstance(item, dict) and item.get("id") == session_id), None)
+    if row is None:
+        return ""
+    messages = [
+        (("用户" if item.get("role") == "user" else "助手"), str(item.get("content") or "").strip())
+        for item in (row.get("messages") or [])
+        if isinstance(item, dict) and item.get("role") in ("user", "assistant")
+        and str(item.get("content") or "").strip()
+    ]
+    if current and messages and messages[-1] == ("用户", current.strip()):
+        messages = messages[:-1]          # 本轮这句马上要重发，别重复一遍
+    messages = messages[-limit:]
+    if not messages:
+        return ""
+    lines = []
+    for role, text in messages:
+        if len(text) > per_message:
+            text = text[:per_message].rstrip() + " …（后面省略）"
+        lines.append(f"{role}：{text}")
+    return ("【换模型之前，这段对话已经聊过下面这些（只用来衔接，不用回放、不用重新确认）：】\n"
+            + "\n".join(lines) + "\n【以上是之前的内容，下面这条才是本轮要处理的】")
+
+
+def _handoff_session(session_id: str, target: str, current: str = "") -> None:
+    """把对话改绑到新引擎，并把之前的轮次存成交接文件。"""
+    text = _ui_transcript(session_id, current)
+    try:
+        path = _handoff_path(session_id)
+        if text:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+        else:
+            path.unlink(missing_ok=True)
+    except OSError:
+        pass
+    harness_store.rebind(SESSIONS_DIR, session_id, target)
+
+
+def _take_handoff(session_id: str | None) -> str:
+    """取走交接文件（只交接一轮，取完即删）。"""
+    if not session_id:
+        return ""
+    path = _handoff_path(session_id)
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return ""
+    try:
+        path.unlink()
+    except OSError:
+        pass
+    return text
+
+
+def _api_history_owner(session_id: str) -> bool:
+    """这段对话的落盘历史是不是 API 直连的。
+
+    老版本 API 直连会话不写绑定记录，只能看历史文件；一旦改绑到别的引擎，
+    绑定记录优先——以后就不能再拿旧文件挡住这个会话。
+    """
+    if not session_id or not history_path(SESSIONS_DIR, session_id).is_file():
+        return False
+    try:
+        record = harness_store.binding(SESSIONS_DIR, session_id)
+    except HarnessError:
+        return False
+    return not record or record.get("runtime") == "api"
+
+
+def _chat_backend(session_id: str | None, *, handoff: str | None = None) -> str:
     selected = "api" if _direct_api_enabled() else _harness_settings()["runtime"]
     if not session_id:
         return selected
@@ -1027,17 +1322,36 @@ def _chat_backend(session_id: str | None) -> str:
         raise HTTPException(409, str(error)) from error
     owner = record.get("runtime")
     if not owner:
-        if history_path(SESSIONS_DIR, session_id).is_file():
+        # 【本机补丁 2026-10-26】旧的推断把「有落盘记录」一律当成 OpenClaw，导致反重力(acp)
+        # 会话只要跑过一轮就被认成 openclaw，每次换模型都报「此会话属于 openclaw」。现在按
+        # 落盘记录里真实写下的底座（runtime 字段）判定；两条传输层（openclaw / api）才共用
+        # 同一份 openclaw transcript，互相之间仍不许换边。
+        _turn = _turn_file(f"web:{session_id}")
+        if selected == "api" and history_path(SESSIONS_DIR, session_id).is_file():
             owner = "api"
         elif ((OPENCLAW_SESSIONS_DIR / f"{_openclaw_session_id(session_id)}.jsonl").is_file()
               or (OPENCLAW_SESSIONS_DIR / f"{_openclaw_session_id(f'web:{session_id}')}.jsonl").is_file()
               or _transport_pin_file(session_id).is_file()
-              or (selected != "api" and _turn_file(f"web:{session_id}").is_file())):
+              or (selected != "api" and _turn.is_file())):
             owner = "openclaw"
+        if _turn.is_file():
+            try:
+                _stamp = json.loads(_turn.read_text(encoding="utf-8")).get("runtime")
+            except (OSError, ValueError):
+                _stamp = None
+            if _stamp in harness_store.IDS and _stamp != "api":
+                # 反重力等其它底座各用各的 transcript，谁写的谁续。
+                if owner == "openclaw":
+                    owner = "openclaw"
+                elif selected == owner or owner is None or owner == "api":
+                    owner = _stamp
     if selected == "api" and owner == "openclaw":
         return selected
     if owner and owner != selected:
-        raise HTTPException(409, f"此会话属于 {owner}，当前选择 {selected}；请新建会话，原历史不变")
+        if handoff is None:
+            raise HTTPException(409, f"此会话属于 {owner}，当前选择 {selected}；请新建会话，原历史不变")
+        # 用户换了另一家的模型：改绑到新引擎，并把之前的对话带过去（handoff 是本轮消息）。
+        _handoff_session(session_id, selected, handoff)
     return selected
 
 
@@ -1118,7 +1432,7 @@ def _api_spec_status(skill: str, env: dict[str, str]) -> dict:
 
 def _agent_thinking_level() -> str:
     try:
-        data = json.loads(_oc_config_path().read_text(encoding="utf-8"))
+        data = json.loads(_oc_config_path().read_text(encoding="utf-8-sig"))
         agents = data.get("agents", {})
         reference = agents.get("defaults", {}).get("model", {})
         for agent in agents.get("list", []):
@@ -1138,12 +1452,26 @@ def _agent_thinking_level() -> str:
     return THINKING_LEVEL
 
 
+def _publishing_message(message: str) -> str:
+    if publishing_mode(read_settings(ENV_FILE)) == "manual":
+        return ("【当前 Web 发布方式：人工提交】AI 只负责创作、排版、素材和审核建议。"
+                "不要调用发布脚本、发布接口、浏览器代填或代点发布。"
+                "引导用户在发布中心审核、复制或导出，再在官方页面亲自提交。"
+                "导出、复制、打开网页和排期均不代表已发布。\n\n" + message)
+    return message
+
+
 def run_agent_sync(msg: str, timeout: int = TIMEOUT_DIRECT, session_id: str | None = None,
                    model: str | None = None) -> str:
     if _direct_api_enabled():
         raise HTTPException(409, "API 直连模式支持聊天；此操作需要具备文件和技能执行工具的 Agent 运行时")
+    msg = _publishing_message(msg)
     sk = session_id or f'web-{int(time.time() * 1000)}'
-    runtime = _chat_backend(session_id)
+    # 用户换过引擎时，这段对话的绑定还在旧引擎上；这里同样改绑并带上之前的对话。
+    runtime = _chat_backend(session_id, handoff="")
+    handoff = _take_handoff(session_id)
+    if handoff:
+        msg = handoff + "\n\n" + msg
     if runtime not in ("api", "openclaw"):
         async def execute():
             request = ChatRequest(message=msg, sessionId=sk)
@@ -1159,7 +1487,6 @@ def run_agent_sync(msg: str, timeout: int = TIMEOUT_DIRECT, session_id: str | No
         if _HARNESS_LOOP is not None and _HARNESS_LOOP.is_running():
             return asyncio.run_coroutine_threadsafe(execute(), _HARNESS_LOOP).result(timeout + 15)
         return asyncio.run(execute())
-    _heal_openclaw_session(sk)   # 清洗历史里无签名 thinking 块，防回放失效
     # 【本机补丁】本轮模型：调用方显式传 > .env 里记着的 > 不传（落回 openclaw.json 默认）
     _model_arg = _normalize_model_arg(model) if model is not None else _openclaw_model_arg()
     # 钉死 --session-id 让 OpenClaw 每轮续同一 transcript（防跨天空闲后新起空会话丢历史，见 _openclaw_session_id）
@@ -1173,6 +1500,8 @@ def run_agent_sync(msg: str, timeout: int = TIMEOUT_DIRECT, session_id: str | No
     xlock = _CrossProcLock(sk)
     if not xlock.acquire(timeout=min(timeout, 300)):
         return '⏳ 这个会话正在另一个窗口运行，请稍候再试'
+    # 同 supervisor：先拿到锁再 heal，避免与正在追加 transcript 的进程并发重写丢行
+    _heal_openclaw_session(sk)
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, cwd=str(PROJECT_ROOT), timeout=timeout + 30, env=_proxy_env())
         out = clean_agent_output(r.stdout or '')
@@ -1202,7 +1531,9 @@ def check_gateway() -> bool:
     try:
         # 端口不能写死：Easel 用 --profile easel，OpenClaw 对非默认 profile 会走
         # 20000 + fnv1a32(profile) % 40000（easel → 37289），见 easel/gateway_endpoint.py。
-        with urllib.request.urlopen(healthz_url(), timeout=3) as response:
+        # 回环 healthz 探针不能继承 http_proxy；否则设置页会把健康的本机 gateway 误报离线。
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(healthz_url(), timeout=3) as response:
             return response.status == 200
     except (OSError, urllib.error.URLError):
         return False
@@ -1287,7 +1618,24 @@ def _read_project_meta(proj: Path) -> dict:
     return meta
 
 
+# 产物树缓存：手机上每次切进「内容库」都会重新挂载页面、重新发这个请求（见前端
+# OutputsPage 的 useEffect），而这是一次全量递归扫描，文件多时单次要跑数十秒。
+# 短 TTL 缓存能吃掉「切走再切回来」这种最常见的重复请求；真正的改动（本页面
+# 发起的删除/新建文件夹/移动）在各自接口里主动清缓存，保证用户自己的操作立即可见；
+# agent 在后台直接写盘产生的新产物，最多等 TTL 这么几秒就会出现，不强求瞬间感知。
+_OUTPUT_TREE_CACHE: dict = {"data": None, "at": 0.0}
+_OUTPUT_TREE_LOCK = threading.Lock()
+OUTPUT_TREE_CACHE_TTL = 8.0
+
+
+def _invalidate_output_tree_cache() -> None:
+    with _OUTPUT_TREE_LOCK:
+        _OUTPUT_TREE_CACHE["data"] = None
+        _OUTPUT_TREE_CACHE["at"] = 0.0
+
+
 def get_output_tree() -> list[dict]:
+    """真正做全量递归扫描的那一份；缓存层见 _get_output_tree_cached。"""
     if not OUTPUTS_DIR.is_dir():
         return []
     items = []
@@ -1305,6 +1653,20 @@ def get_output_tree() -> list[dict]:
         items.append(node)
     # 按最后修改时间倒序：最近产物排最前（供工作台「最近产物」与内容库时间排序）
     return sorted(items, key=lambda x: x.get('mtime', 0), reverse=True)
+
+
+def _get_output_tree_cached(force: bool = False) -> list[dict]:
+    now = time.monotonic()
+    if not force:
+        with _OUTPUT_TREE_LOCK:
+            cached = _OUTPUT_TREE_CACHE["data"]
+            if cached is not None and (now - _OUTPUT_TREE_CACHE["at"]) < OUTPUT_TREE_CACHE_TTL:
+                return cached
+    data = get_output_tree()
+    with _OUTPUT_TREE_LOCK:
+        _OUTPUT_TREE_CACHE["data"] = data
+        _OUTPUT_TREE_CACHE["at"] = time.monotonic()
+    return data
 
 
 def _safe_output_path(rel: str) -> Path:
@@ -1356,6 +1718,75 @@ async def static_file(path: str):
     return FileResponse(fp, headers=headers)
 
 
+# ---- 手机和电脑共用同一份对话记录 ----
+# 以前对话只存在浏览器 localStorage 里：换个地址就等于换了个网站，
+# 手机和电脑各存各的。现在两边都读写这一份文件。
+UI_SESSIONS_FILE = PROJECT_ROOT / "sessions" / "ui_sessions.json"
+_UI_SESSIONS_LOCK = threading.Lock()
+
+
+@app.get("/api/sessions/sync")
+async def get_ui_sessions():
+    with _UI_SESSIONS_LOCK:
+        if not UI_SESSIONS_FILE.is_file():
+            return {"sessions": [], "saved_at": 0}
+        try:
+            data = json.loads(UI_SESSIONS_FILE.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return {"sessions": [], "saved_at": 0}
+    return data if isinstance(data, dict) else {"sessions": [], "saved_at": 0}
+
+
+@app.post("/api/sessions/sync")
+async def put_ui_sessions(payload: dict):
+    sessions = payload.get("sessions")
+    if not isinstance(sessions, list):
+        raise HTTPException(400, "sessions 必须是数组")
+    removed = payload.get("removedIds")
+    with _UI_SESSIONS_LOCK:
+        # 和盘上已有的合并，而不是整份覆盖。
+        # 以前是谁最后推谁说了算：一个刚打开、本地还是空的页面推一次，
+        # 就能把另一台设备的历史记录整个顶掉。现在按 id 取并集，同一条取消息多的。
+        old: dict = {}
+        if UI_SESSIONS_FILE.is_file():
+            try:
+                loaded = json.loads(UI_SESSIONS_FILE.read_text(encoding="utf-8"))
+                old = loaded if isinstance(loaded, dict) else {}
+            except (OSError, json.JSONDecodeError):
+                old = {}
+        by_id = {s["id"]: s for s in (old.get("sessions") or [])
+                 if isinstance(s, dict) and s.get("id")}
+
+        # 【2026-11-11】删除要单独记一笔（墓碑）。
+        # 光靠"推一份没有它的列表"删不掉：下面按 id 取并集，会把盘上那份又合回来，
+        # 下一台设备一拉就复活——表现就是「删了还在」。所以删掉的 id 记进 deleted，
+        # 30 天内谁的推送里带着它都跳过。
+        now = time.time()
+        tombs = {k: v for k, v in (old.get("deleted") or {}).items() if isinstance(k, str)}
+        if isinstance(removed, list):
+            for rid in removed:
+                if isinstance(rid, str) and rid:
+                    tombs[rid] = now
+        tombs = {k: v for k, v in tombs.items()
+                 if now - float(v or 0) < 30 * 24 * 3600}
+        for rid in tombs:
+            by_id.pop(rid, None)
+
+        for s in sessions:
+            if not isinstance(s, dict) or not s.get("id") or s["id"] in tombs:
+                continue
+            prev = by_id.get(s["id"])
+            if prev is None or len(s.get("messages") or []) >= len(prev.get("messages") or []):
+                by_id[s["id"]] = s
+        merged = sorted(by_id.values(), key=lambda s: s.get("created") or 0, reverse=True)
+        data = {"sessions": merged, "saved_at": now, "deleted": tombs}
+        UI_SESSIONS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = UI_SESSIONS_FILE.with_name("ui_sessions.json.tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, UI_SESSIONS_FILE)
+    return {"ok": True, "count": len(merged)}
+
+
 @app.get("/api/status")
 async def api_status():
     direct = _direct_api_enabled()
@@ -1370,7 +1801,7 @@ async def api_status():
     elif runtime == "openclaw":
         ready = await asyncio.to_thread(check_gateway)
     else:
-        ready = harnesses.describe(runtime)["installed"]
+        ready = (await asyncio.to_thread(harnesses.describe, runtime))["installed"]
     return {"gateway": ready, "transport": "api" if direct else (
                 CHAT_TRANSPORT if runtime == "openclaw" else runtime), "runtime": runtime,
             "skills": get_skills(), "personas": list_personas()}
@@ -1390,7 +1821,7 @@ async def api_settings_bootstrap():
     direct = _direct_api_enabled()
     runtime = _harness_settings()["runtime"]
     if runtime not in ("api", "openclaw"):
-        installed = harnesses.describe(runtime)["installed"]
+        installed = (await asyncio.to_thread(harnesses.describe, runtime))["installed"]
         return {"modelConfigured": installed, "envKeyOk": installed, "routeOk": installed,
                 "routeDetail": "CLI 已安装；请在终端完成原生登录，并发送消息验证模型可用性",
                 "gatewayUp": installed, "openclawConfigExists": False, "installWarnings": [],
@@ -1424,7 +1855,7 @@ async def api_settings_bootstrap():
         'envKeyOk': env_ok,
         'routeOk': bool(route_ok),
         'routeDetail': route_detail,
-        'gatewayUp': bool(route_ok) if direct else bool(check_gateway()),
+        'gatewayUp': bool(route_ok) if direct else bool(await asyncio.to_thread(check_gateway)),
         'openclawConfigExists': _oc_config_path().is_file(),
         'installWarnings': warnings,
     }
@@ -1461,7 +1892,8 @@ async def api_gateway_restart():
         return {'ok': False, 'note': '重启超时；可稍后刷新，或手动运行 bash scripts/gateway.sh restart'}
     except Exception as e:  # noqa: BLE001
         return {'ok': False, 'note': f'重启失败：{e}'}
-    up = check_gateway()
+    # check_gateway 里有阻塞的 urllib 探针（最多 3s）：丢线程，别卡事件循环
+    up = await asyncio.to_thread(check_gateway)
     tail = clean_agent_output(r.stdout or '')[-200:]
     return {'ok': bool(up), 'gatewayUp': bool(up),
             'note': tail or ('网关已重启' if up else '网关未就绪，请查看 /tmp/easel-gateway.log')}
@@ -1544,6 +1976,53 @@ async def api_persona_delete(name: str):
 @app.get("/api/skills")
 async def api_skills():
     return get_skills()
+
+
+def _modules_payload() -> dict:
+    """模块快照 + 「要不要重启网关」。
+
+    openclaw 的技能清单在网关进程里组装，改完配置得重启才肯定生效；acp / api
+    是每轮现拼提示词（harness_instructions），下一轮自动生效，不用重启。
+    """
+    from easel import skill_modules
+    snap = skill_modules.summary()
+    runtime = _active_runtime()
+    snap["runtime"] = runtime
+    snap["needsGatewayRestart"] = runtime == "openclaw"
+    return snap
+
+
+@app.get("/api/skills/modules")
+async def api_skill_modules():
+    """技能模块（平台 × 形态 + 通用）与当前开关状态。"""
+    return _modules_payload()
+
+
+class SkillModulesRequest(BaseModel):
+    enabled: list[str] = []
+
+
+@app.put("/api/skills/modules")
+async def api_skill_modules_save(req: SkillModulesRequest):
+    """保存模块开关，并同步写进 OpenClaw 的 skills.entries（关掉的技能 = enabled:false）。
+
+    不自动重启网关：重启会打断正在跑的对话。前端保存后提示「重启网关生效」，
+    由用户点按钮调 /api/gateway/restart。
+    """
+    from easel import skill_modules
+    from easel.skill_router import reset_cache
+    try:
+        selected = skill_modules.set_enabled(req.enabled)
+    except ValueError as error:
+        raise HTTPException(400, str(error)) from None
+    disabled = [n for n in (p.name for p in (SKILLS_DIR / 'builtin').iterdir() if (p / 'SKILL.md').is_file())
+                if not skill_modules.skill_enabled(n)]
+    applied = await asyncio.to_thread(skill_modules.apply_openclaw, disabled)
+    reset_cache()
+    modules = await asyncio.to_thread(_modules_payload)
+    return {"ok": bool(applied.get("ok")), "modules": modules,
+            "enabledModules": sorted(selected), "disabledSkills": len(disabled),
+            "applied": applied, "needsGatewayRestart": modules["needsGatewayRestart"]}
 
 
 @app.get("/api/skill/{name}")
@@ -1723,7 +2202,7 @@ def _model_channels(runtime: str | None = None) -> dict:
     try:
         oc = _oc_config_path()
         if not direct and oc.is_file():
-            primary = str(json.loads(oc.read_text(encoding="utf-8"))
+            primary = str(json.loads(oc.read_text(encoding="utf-8-sig"))
                           .get("agents", {}).get("defaults", {}).get("model", {}).get("primary", ""))
     except Exception:  # noqa: BLE001
         pass
@@ -1802,7 +2281,7 @@ def _model_channels(runtime: str | None = None) -> dict:
     try:
         oc = _oc_config_path()
         if not direct and oc.is_file():
-            provs = (json.loads(oc.read_text(encoding="utf-8"))
+            provs = (json.loads(oc.read_text(encoding="utf-8-sig"))
                      .get("models", {}).get("providers", {})) or {}
             for pkey, pv in provs.items():
                 if pkey in ("openai", "anthropic", "relay") or not isinstance(pv, dict):
@@ -1884,6 +2363,86 @@ def _model_channels(runtime: str | None = None) -> dict:
             "transport": "api" if direct else "openclaw"}
 
 
+# ───────────────────────────────────────────────────────────────────────────
+# 生图多套 API（2026-10-29）
+# 生图只有一个供应商槽位（IMG_* 三个键），以前面板里只能存一套，想换一家就得把
+# Key 整个重填一遍。这里把「多套」存进 .model_apis.json，开关选中的那一套在
+# 切换/保存时写回 .env 的 IMG_*，生成脚本（ai_image.py 等）一行都不用改。
+# ───────────────────────────────────────────────────────────────────────────
+API_PROFILES_FILE = PROJECT_ROOT / ".model_apis.json"
+
+
+def _load_api_profiles() -> dict:
+    try:
+        if API_PROFILES_FILE.is_file():
+            data = json.loads(API_PROFILES_FILE.read_text(encoding='utf-8'))
+            return data if isinstance(data, dict) else {}
+    except Exception:  # noqa: BLE001
+        pass
+    return {}
+
+
+def _save_api_profiles(data: dict) -> None:
+    tmp = API_PROFILES_FILE.with_suffix('.json.tmp')
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
+    tmp.replace(API_PROFILES_FILE)
+
+
+def _image_api_profiles() -> list[dict]:
+    """生图 API 列表。第一次打开时把 .env 里正在用的那套收成第一条，
+    否则用户会觉得「配置没了」。"""
+    data = _load_api_profiles()
+    rows = data.get('image')
+    if isinstance(rows, list):
+        return rows
+    env = _read_env()
+    base = (env.get('IMG_BASE_URL') or '').strip()
+    key = (env.get('IMG_API_KEY') or '').strip()
+    if not base and not key:
+        return []
+    try:
+        host = urllib.parse.urlparse(base).netloc
+    except Exception:  # noqa: BLE001
+        host = ''
+    rows = [{
+        'id': uuid.uuid4().hex[:8],
+        'name': host or '默认配置',
+        'baseUrl': base,
+        'model': (env.get('IMG_MODEL') or '').strip(),
+        'key': key,
+        'enabled': True,
+    }]
+    data['image'] = rows
+    _save_api_profiles(data)
+    return rows
+
+
+def _apply_image_profile(entry: dict) -> None:
+    """把选中的那套写进 .env。Key 为空时不写（不能把一把能用的 Key 清掉）。"""
+    updates = {
+        'IMG_BASE_URL': (entry.get('baseUrl') or '').strip(),
+        'IMG_MODEL': (entry.get('model') or '').strip(),
+    }
+    key = (entry.get('key') or '').strip()
+    if key:
+        updates['IMG_API_KEY'] = key
+    _write_env_direct(updates, allow_empty=True)
+
+
+def _api_profiles_payload(note: str = '') -> dict:
+    return {
+        'entries': [{
+            'id': r.get('id', ''),
+            'name': r.get('name', ''),
+            'baseUrl': r.get('baseUrl', ''),
+            'model': r.get('model', ''),
+            'keyMasked': _mask_key(r.get('key', '')),
+            'enabled': bool(r.get('enabled')),
+        } for r in _image_api_profiles()],
+        'note': note,
+    }
+
+
 class ChatTransportRequest(BaseModel):
     transport: str
 
@@ -1893,6 +2452,7 @@ class HarnessSettingsRequest(BaseModel):
     model: str = Field(default="", max_length=240)
     sandbox: str = "workspace-write"
     codex_auto_approve: StrictBool | None = None
+    codex_effort: str | None = Field(default=None, max_length=16)
 
 
 @app.get("/api/settings/harness")
@@ -1911,12 +2471,17 @@ async def api_harness_settings_save(req: HarnessSettingsRequest):
         raise HTTPException(400, "请选择只读或工作区写入权限")
     if any(ord(character) < 32 for character in req.model):
         raise HTTPException(400, "模型名称不能包含控制字符")
+    if req.codex_effort is not None and req.codex_effort not in harness_store.CODEX_EFFORTS:
+        raise HTTPException(400, "请选择模型支持的推理强度")
     if "EASEL_AGENT_RUNTIME" in read_settings(ENV_FILE):
         raise HTTPException(409, "启动环境固定了底座，请修改 EASEL_AGENT_RUNTIME 后重启")
-    if _RUNNING_CHAT or _BG_TASKS or _DIRECT_CHAT_TASKS or _HARNESS_TASKS:
+    if _RUNNING_CHAT or _BG_TASKS or _DIRECT_CHAT_TASKS or _HARNESS_TASKS or _CODEX_LOGIN.busy:
         raise HTTPException(409, "请等待当前任务完成或停止后切换底座")
-    if req.runtime not in ("api", "openclaw") and not harnesses.describe(req.runtime)["installed"]:
+    if (req.runtime not in ("api", "openclaw")
+            and not (await asyncio.to_thread(harnesses.describe, req.runtime))["installed"]):
         raise HTTPException(409, "请先在终端安装并配置对应 Agent CLI，再切换")
+    if _RUNNING_CHAT or _BG_TASKS or _DIRECT_CHAT_TASKS or _HARNESS_TASKS or _CODEX_LOGIN.busy:
+        raise HTTPException(409, "请等待当前任务完成或停止后切换底座")
     config = _harness_settings()
     if req.runtime == "openclaw" and api_mode(read_settings(ENV_FILE)):
         if "EASEL_CHAT_TRANSPORT" in os.environ:
@@ -1926,11 +2491,105 @@ async def api_harness_settings_save(req: HarnessSettingsRequest):
     config["sandbox"] = req.sandbox
     if req.runtime == "codex" and req.codex_auto_approve is not None:
         config["codex_auto_approve"] = req.codex_auto_approve
+    if req.runtime == "codex" and req.codex_effort is not None:
+        config["codex_effort"] = req.codex_effort
     config["models"] = {**config["models"], req.runtime: req.model.strip()}
     harness_store.write_json(OUTPUTS_DIR / "_harness" / "config.json", config)
     from easel.harnesses.rpc import close_sessions
     await close_sessions()
     return await api_harness_settings()
+
+
+class CodexProbeRequest(BaseModel):
+    model: str = Field(default="", max_length=240)
+    effort: str = Field(default="", max_length=16)
+
+
+_CODEX_PROBE_RUNNING = False
+from easel.harnesses.codex_login import CodexLogin
+_CODEX_LOGIN = CodexLogin()
+
+
+class CodexLoginRequest(BaseModel):
+    method: str = "browser"
+
+
+class CodexLoginCancelRequest(BaseModel):
+    id: str = Field(min_length=1, max_length=64)
+
+
+@app.get("/api/settings/harness/codex/login")
+async def api_codex_login_state():
+    return JSONResponse(_CODEX_LOGIN.snapshot(), headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/settings/harness/codex/login")
+async def api_codex_login_start(req: CodexLoginRequest):
+    if req.method not in ("browser", "device"):
+        raise HTTPException(400, "请选择浏览器登录或验证码登录")
+    if _RUNNING_CHAT or _BG_TASKS or _DIRECT_CHAT_TASKS or _HARNESS_TASKS or _CODEX_PROBE_RUNNING:
+        raise HTTPException(409, "请等待当前任务完成后登录")
+    try:
+        result = await _CODEX_LOGIN.start(_codex_diagnostic_request(), req.method)
+    except HarnessError as error:
+        raise HTTPException(409, str(error)) from error
+    return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/settings/harness/codex/login/cancel")
+async def api_codex_login_cancel(req: CodexLoginCancelRequest):
+    try:
+        result = await _CODEX_LOGIN.cancel(req.id)
+    except HarnessError as error:
+        raise HTTPException(409, str(error)) from error
+    return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/settings/harness/codex/logout")
+async def api_codex_logout():
+    if _CODEX_LOGIN.busy:
+        raise HTTPException(409, "请先完成或取消当前登录")
+    if _RUNNING_CHAT or _BG_TASKS or _DIRECT_CHAT_TASKS or _HARNESS_TASKS or _CODEX_PROBE_RUNNING:
+        raise HTTPException(409, "请等待当前任务完成后退出 Codex")
+    try:
+        result = await _CODEX_LOGIN.logout(_codex_diagnostic_request())
+    except HarnessError as error:
+        raise HTTPException(409, str(error)) from error
+    return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+
+def _codex_diagnostic_request(model="", effort=""):
+    if any(ord(character) < 32 for character in model) or effort not in harness_store.CODEX_EFFORTS:
+        raise HTTPException(400, "模型名称或推理强度无效")
+    if not harnesses.describe("codex")["installed"]:
+        raise HTTPException(409, "未检测到 Codex CLI，请先安装并执行 codex login")
+    return RunRequest("", PROJECT_ROOT, {
+        **read_settings(ENV_FILE), **_proxy_env(), "EASEL_ROOT": str(PROJECT_ROOT),
+        "EASEL_AGENT_RUNTIME": "codex"}, model=model, sandbox="read-only", codex_effort=effort)
+
+
+@app.get("/api/settings/harness/codex/status")
+async def api_codex_status():
+    from easel.harnesses.codex_diagnostics import account_status
+    if _CODEX_LOGIN.busy:
+        return {"state": "unknown", "windows": [], "quotaNote": "账号操作进行中，请完成后刷新状态。"}
+    return await account_status(_codex_diagnostic_request())
+
+
+@app.post("/api/settings/harness/codex/probe")
+async def api_codex_probe(req: CodexProbeRequest):
+    global _CODEX_PROBE_RUNNING
+    from easel.harnesses.codex_diagnostics import probe
+    request = _codex_diagnostic_request(req.model.strip(), req.effort)
+    if _CODEX_LOGIN.busy:
+        raise HTTPException(409, "请先完成或取消登录，再测试连接")
+    if _CODEX_PROBE_RUNNING:
+        raise HTTPException(409, "连接测试正在运行，请稍后重试")
+    _CODEX_PROBE_RUNNING = True
+    try:
+        return await probe(request)
+    finally:
+        _CODEX_PROBE_RUNNING = False
 
 
 @app.post("/api/settings/chat/transport")
@@ -1941,7 +2600,7 @@ async def api_chat_transport_save(req: ChatTransportRequest):
         raise HTTPException(409, "启动环境固定了执行引擎，请修改 EASEL_AGENT_RUNTIME 后重启")
     if "EASEL_CHAT_TRANSPORT" in os.environ:
         raise HTTPException(409, "运行环境已指定 EASEL_CHAT_TRANSPORT，请修改启动环境后重启")
-    if _RUNNING_CHAT or _BG_TASKS or _DIRECT_CHAT_TASKS or _HARNESS_TASKS:
+    if _RUNNING_CHAT or _BG_TASKS or _DIRECT_CHAT_TASKS or _HARNESS_TASKS or _CODEX_LOGIN.busy:
         raise HTTPException(409, "请等待当前对话完成或停止后切换模式")
     config = _harness_settings()
     _write_env_direct({"EASEL_CHAT_TRANSPORT": "api" if req.transport == "api" else "http"})
@@ -1950,6 +2609,43 @@ async def api_chat_transport_save(req: ChatTransportRequest):
     from easel.harnesses.rpc import close_sessions
     await close_sessions()
     return _model_channels()
+
+
+class ProxyRequest(BaseModel):
+    proxy: str = ''
+
+
+@app.get("/api/settings/proxy")
+async def api_settings_proxy_get():
+    """读取网络代理配置：source=env（启动环境固定，设置页只读）/ envfile（.env 持久化）/ none。"""
+    proxy = _easel_proxy()
+    source = 'env' if 'EASEL_PROXY' in os.environ else ('envfile' if proxy else 'none')
+    return {'proxy': proxy, 'source': source}
+
+
+@app.post("/api/settings/proxy")
+async def api_settings_proxy_save(req: ProxyRequest):
+    """保存/清除网络代理（写 .env 的 EASEL_PROXY，空串=清除）。
+    立即生效：登录/发布/热点等子进程每次启动都经 _proxy_env 重新解析，无需重启服务。"""
+    if 'EASEL_PROXY' in os.environ:
+        raise HTTPException(409, '启动环境已指定 EASEL_PROXY，设置页无法覆盖；请改启动环境后重启')
+    proxy = (req.proxy or '').strip()
+    if proxy:
+        try:
+            u = urllib.parse.urlsplit(proxy)
+        except ValueError:
+            u = None
+        try:
+            valid = (u is not None and u.scheme in ('http', 'https', 'socks5', 'socks5h')
+                     and bool(u.hostname) and u.port != 0 and u.username is None and u.password is None
+                     and not u.query and not u.fragment and u.path in ('', '/')
+                     and not any(c.isspace() or ord(c) < 32 for c in proxy) and '\\' not in proxy)
+        except ValueError:
+            valid = False
+        if not valid:
+            raise HTTPException(400, '代理地址需形如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080（不含用户名密码）')
+    _write_env({'EASEL_PROXY': proxy})   # 空串 → 删除该行（清除代理）
+    return {'ok': True, 'proxy': proxy, 'source': 'envfile' if proxy else 'none'}
 
 
 @app.get("/api/settings/models")
@@ -1962,6 +2658,89 @@ async def api_settings_models(runtime: str | None = None):
     return await asyncio.to_thread(_model_channels, runtime)
 
 
+class ApiProfileIn(BaseModel):
+    id: str = ""
+    name: str = ""
+    baseUrl: str = ""
+    model: str = ""
+    key: str = ""
+    enabled: bool = False
+
+
+class ApiProfilesSaveRequest(BaseModel):
+    entries: list[ApiProfileIn] = Field(default_factory=list)
+
+
+class ApiProfileActivateRequest(BaseModel):
+    id: str = ""
+
+
+@app.get("/api/settings/api-profiles")
+async def api_api_profiles():
+    """生图的多套 API 列表（Key 只回脱敏值）。"""
+    return await asyncio.to_thread(_api_profiles_payload)
+
+
+@app.post("/api/settings/api-profiles")
+async def api_api_profiles_save(req: ApiProfilesSaveRequest):
+    """保存生图 API 列表；打开的（最多一套）当场写进 .env。"""
+    old = {r.get('id'): r for r in _image_api_profiles()}
+    rows = []
+    for e in req.entries:
+        base = (e.baseUrl or '').strip().rstrip('/')
+        key = (e.key or '').strip()
+        if base and not _valid_base_url(base):
+            raise HTTPException(400, f'根地址需是合法的 http(s):// 地址：{base[:60]}')
+        if key and any(c.isspace() for c in key):
+            raise HTTPException(400, 'API Key 不能包含空白字符')
+        pid = (e.id or '').strip() or uuid.uuid4().hex[:8]
+        rows.append({
+            'id': pid,
+            'name': (e.name or '').strip()[:60] or base or '未命名',
+            'baseUrl': base[:300],
+            'model': (e.model or '').strip()[:120],
+            # Key 留空 = 沿用这一条已存的：前端只拿得到脱敏值，不能让它把真 Key 覆盖成空
+            'key': key or (old.get(pid) or {}).get('key', ''),
+            'enabled': bool(e.enabled),
+        })
+    on = [r for r in rows if r['enabled']]
+    if len(on) > 1:
+        raise HTTPException(400, '同一时间只能打开一套 API')
+    if on and not on[0]['key']:
+        raise HTTPException(400, f'「{on[0]["name"]}」还没填 API Key，先把 Key 填上再打开')
+    data = _load_api_profiles()
+    data['image'] = rows
+    _save_api_profiles(data)
+    if on:
+        await asyncio.to_thread(_apply_image_profile, on[0])
+    return await asyncio.to_thread(
+        _api_profiles_payload, '已保存' if on else '已保存（当前没有打开的 API）')
+
+
+@app.post("/api/settings/api-profiles/activate")
+async def api_api_profiles_activate(req: ApiProfileActivateRequest):
+    """开关：开一套就关掉其余，并立刻写进 .env —— 生成脚本下次调用就是新的那家。"""
+    rows = _image_api_profiles()
+    target = (req.id or '').strip()
+    hit = None
+    for r in rows:
+        r['enabled'] = bool(target) and r.get('id') == target
+        if r['enabled']:
+            hit = r
+    if target and not hit:
+        raise HTTPException(404, '找不到这套 API，刷新后再试')
+    if hit and not (hit.get('key') or '').strip():
+        raise HTTPException(400, f'「{hit.get("name") or "这套 API"}」还没填 API Key，先把 Key 填上再打开')
+    data = _load_api_profiles()
+    data['image'] = rows
+    _save_api_profiles(data)
+    if hit:
+        await asyncio.to_thread(_apply_image_profile, hit)
+    return await asyncio.to_thread(
+        _api_profiles_payload,
+        f'已切换到「{hit.get("name") or hit.get("baseUrl") or "这套"}」' if hit else '已关闭（暂时没有打开的 API）')
+
+
 # ───────────────────────────────────────────────────────────────────────────
 # 【本机补丁 2026-10-12】对话页模型下拉的两个接口
 #
@@ -1970,47 +2749,161 @@ async def api_settings_models(runtime: str | None = None):
 #   - 这两个管「这轮用哪个模型」，只写 .env 的 EASEL_AGENT_MODEL，重启不丢、每轮生效
 # 名字刻意避开 /api/settings/* 前缀，免得以后官方改面板时撞车。
 # ───────────────────────────────────────────────────────────────────────────
+# ── 【本机补丁 2026-10-24】对话页模型下拉接原生底座清单 ────────────────────
+# 底座是 codex / opencode / ACP（反重力）时，对话页那个下拉不能再去列 magpie 中转
+# 的模型：那是「仅聊天 / OpenClaw」那条链路的清单，选了也不生效。这里改成列底座
+# 自己的原生模型，选中写回 outputs/_harness/config.json 的 models.<runtime>。
+_NATIVE_RUNTIME_IDS = ("codex", "opencode", "acp", "hermes")
+_native_catalog: dict[str, tuple[float, list[dict]]] = {}
+_NATIVE_CATALOG_TTL = 60.0
+
+
+def _active_runtime() -> str:
+    try:
+        return str(_harness_settings().get("runtime") or "api")
+    except Exception:
+        return "api"
+
+
+async def _native_models(runtime: str, refresh: bool = False) -> list[dict]:
+    cached = _native_catalog.get(runtime)
+    now = time.monotonic()
+    if cached and not refresh and now - cached[0] < _NATIVE_CATALOG_TTL:
+        return cached[1]
+    from easel.harnesses.models import available_models
+    request = RunRequest("", PROJECT_ROOT, {
+        **_proxy_env(), "EASEL_ROOT": str(PROJECT_ROOT), "EASEL_AGENT_RUNTIME": runtime})
+    models = await asyncio.wait_for(available_models(runtime, request), 30)
+    _native_catalog[runtime] = (now, models)
+    return models
+
+
+def _model_supports_video(model_id: str, engine: str) -> bool:
+    """Only ACP Gemini-family models support reading attached video files directly."""
+    return engine == "acp" and "gemini" in (model_id or "").lower()
+
+
 @app.get("/api/models")
 async def api_models(refresh: bool = False):
-    """列出 magpie 中转上可选的模型（含分组/参数形式）+ 当前选中的那个。"""
-    models, error = await asyncio.to_thread(_fetch_magpie_models, refresh)
-    current = _selected_model()
+    """两组一起列，选哪组就自动切哪套引擎（【本机补丁 2026-10-24 第二版】）。
+
+    - 组 antigravity：反重力（ACP 底座）自带的 13 个模型 → engine=acp
+    - 组 magpie：本地中转的 10 个模型 → engine=openclaw
+    两边互斥：同一时刻只有一个引擎在跑，切过去几秒生效，上下文不跨引擎。
+    """
+    models: list[dict] = []
+    errors: list[str] = []
+
+    try:
+        native = await _native_models("acp", refresh)
+    except asyncio.TimeoutError:
+        native, _t = [], errors.append("反重力模型清单读取超时")
+    except (HarnessError, OSError, UnicodeError) as failure:
+        native, _t = [], errors.append(f"反重力模型清单读不到（{failure}）")
+    for item in native:
+        models.append({
+            "id": item["id"],
+            "label": item.get("label") or item["id"],
+            "group": "antigravity",
+            "engine": "acp",
+            "arg": item["id"],
+            "default": bool(item.get("default")),
+            "supportsVideo": _model_supports_video(item["id"], "acp"),
+        })
+
+    transit, transit_error = await asyncio.to_thread(_fetch_magpie_models, refresh)
+    if transit_error:
+        errors.append(f"中转连不上（{transit_error}）")
+    for item in transit:
+        models.append({
+            "id": item["id"],
+            "label": item.get("label") or item["id"],
+            "group": "magpie",
+            "engine": "openclaw",
+            "arg": item.get("arg") or "",
+            "supportsVideo": False,
+        })
+
+    runtime = _active_runtime()
+    if runtime in _NATIVE_RUNTIME_IDS:
+        current = (_harness_settings().get("models") or {}).get(runtime, "") or ""
+        engine = runtime
+    else:
+        current = _selected_model()
+        engine = "openclaw"
     return {
         "models": models,
         "current": current,
-        "currentArg": _normalize_model_arg(current) or "",
-        "provider": OPENCLAW_MODEL_PROVIDER,
+        "currentArg": current,
+        "provider": runtime,
+        "engine": engine,
         "baseUrl": MAGPIE_BASE_URL,
-        "error": error,
+        "error": "；".join(errors) if errors else None,
     }
 
 
 class ModelSelectRequest(BaseModel):
     model: str = ""
+    engine: str | None = None
+
+
+def _switch_engine(runtime: str) -> None:
+    """切底座引擎：写 config.json 的 runtime。切完下次对话才生效，几秒的事。"""
+    config = _harness_settings()
+    if str(config.get("runtime") or "") == runtime:
+        return
+    config["runtime"] = runtime
+    harness_store.write_json(OUTPUTS_DIR / "_harness" / "config.json", config)
 
 
 @app.post("/api/models/select")
 async def api_models_select(req: ModelSelectRequest):
-    """记住选中的模型（写 .env）。传空字符串 = 恢复默认。"""
+    """记住选中的模型，并自动切到它所属的引擎。传空字符串 = 恢复默认。
+
+    engine=acp → 反重力自带模型，写 config.json 的 models.acp
+    engine=openclaw → 中转模型，写 .env 的 EASEL_AGENT_MODEL
+    """
     value = (req.model or "").strip()
-    if not value:
-        _write_env({MODEL_ENV_KEY: ""})
-        return {"ok": True, "current": ""}
-    if len(value) > 200 or any(ord(ch) < 32 for ch in value):
+    engine = (req.engine or "").strip().lower()
+    if not engine:
+        # 老前端不带 engine：按 id 反查它属于哪一组
+        try:
+            native_ids = {m["id"] for m in await _native_models("acp")}
+        except (asyncio.TimeoutError, HarnessError, OSError, UnicodeError):
+            native_ids = set()
+        engine = "acp" if value and value in native_ids else "openclaw"
+
+    if engine == "acp":
+        if len(value) > 240 or any(ord(ch) < 32 for ch in value):
+            raise HTTPException(400, "模型 id 不合法")
+        config = _harness_settings()
+        config["runtime"] = "acp"
+        config["models"] = {**(config.get("models") or {}), "acp": value}
+        harness_store.write_json(OUTPUTS_DIR / "_harness" / "config.json", config)
+        try:
+            from easel.harnesses.rpc import close_sessions
+            await close_sessions()
+        except Exception:  # noqa: BLE001  切引擎时关旧会话失败不该挡住选择
+            pass
+        return {"ok": True, "current": value, "arg": value, "engine": "acp"}
+
+    if value and (len(value) > 200 or any(ord(ch) < 32 for ch in value)):
         raise HTTPException(400, "模型 id 不合法")
-    # 必须在 magpie 当前清单里——否则 openclaw 会拿着一个不存在的模型空跑一轮
-    models, error = await asyncio.to_thread(_fetch_magpie_models, True)
-    if error:
-        raise HTTPException(409, f"读不到中转的模型清单（{error}），请确认 magpie 已启动")
-    if value not in {m["id"] for m in models}:
-        raise HTTPException(400, "这个模型不在当前中转的清单里，请刷新后重选")
+    if value:
+        # 必须在 magpie 当前清单里——否则 openclaw 会拿着不存在的模型空跑一轮
+        models, error = await asyncio.to_thread(_fetch_magpie_models, True)
+        if error:
+            raise HTTPException(409, f"读不到中转的模型清单（{error}），请确认 magpie 已启动")
+        if value not in {m["id"] for m in models}:
+            raise HTTPException(400, "这个模型不在当前中转的清单里，请刷新后重选")
     _write_env({MODEL_ENV_KEY: value})
-    return {"ok": True, "current": value, "arg": _normalize_model_arg(value) or ""}
+    _switch_engine("openclaw")
+    return {"ok": True, "current": value, "arg": _normalize_model_arg(value) or "", "engine": "openclaw"}
 
 
 @app.post("/api/settings/harness/models/{runtime}")
 async def api_harness_models(runtime: str):
-    if runtime not in ("codex", "opencode"):
+    if runtime not in ("codex", "opencode", "acp", "hermes"):
         raise HTTPException(400, "此底座不支持原生模型列表")
     from easel.harnesses.base import RunRequest
     from easel.harnesses.models import available_models
@@ -2025,9 +2918,14 @@ async def api_harness_models(runtime: str):
     return {"runtime": runtime, "models": models}
 
 
-def _write_env_direct(updates: dict[str, str]) -> None:
-    """后端受控键位专用：就地更新/追加 .env（不做 allowlist 过滤，仅服务端固定映射调用）。原子写。"""
-    updates = {k: v for k, v in updates.items() if k and v.strip() != ''}
+def _write_env_direct(updates: dict[str, str], *, allow_empty: bool = False) -> None:
+    """后端受控键位专用：就地更新/追加 .env（不做 allowlist 过滤，仅服务端固定映射调用）。原子写。
+
+    allow_empty=True 时允许写入空值（用于「切换 API 后把用不上的模型名清掉」）；
+    默认仍然丢掉空值，避免任何调用方手滑把已有配置清空。
+    """
+    updates = {k: (v or '') for k, v in updates.items()
+               if k and (allow_empty or (v or '').strip() != '')}
     if not updates:
         return
     _guard_env_values(updates)
@@ -2070,7 +2968,7 @@ def _openclaw_provider_creds() -> dict[str, tuple[str, str]]:
     """读 openclaw.json 里每个 chat 供应商现存的 (baseUrl, apiKey)。读不到就当空表（不阻断保存）。"""
     try:
         oc = _oc_config_path()
-        provs = json.loads(oc.read_text(encoding='utf-8')).get('models', {}).get('providers', {})
+        provs = json.loads(oc.read_text(encoding='utf-8-sig')).get('models', {}).get('providers', {})
         return {k: (str(v.get('baseUrl') or ''), str(v.get('apiKey') or ''))
                 for k, v in provs.items() if isinstance(v, dict)}
     except Exception:  # noqa: BLE001
@@ -2087,7 +2985,7 @@ def _sync_openclaw_chat(provider_updates: dict[str, dict], keep_custom: set[str]
         oc = _oc_config_path()
         if not oc.is_file():
             return ''
-        data = json.loads(oc.read_text(encoding='utf-8'))
+        data = json.loads(oc.read_text(encoding='utf-8-sig'))
         providers = data.setdefault('models', {}).setdefault('providers', {})
         changed = False
         for pkey in [k for k in list(providers.keys())
@@ -2119,11 +3017,13 @@ def _sync_openclaw_chat(provider_updates: dict[str, dict], keep_custom: set[str]
                 models = prov.get('models') if isinstance(prov.get('models'), list) and prov.get('models') else [{}]
                 if not isinstance(models[0], dict):
                     models = [{}]
-                if models[0].get('id') != model:
+                old_model = models[0].get('id')
+                if old_model != model:
                     models[0]['id'] = model
                     changed = True
                 model_name = models[0].get('name')
-                if not isinstance(model_name, str) or not model_name.strip():
+                if (not isinstance(model_name, str) or not model_name.strip()
+                        or (model_name == old_model and old_model != model)):
                     models[0]['name'] = model
                     changed = True
                 prov['models'] = models
@@ -2163,7 +3063,7 @@ def _sync_openclaw_chat(provider_updates: dict[str, dict], keep_custom: set[str]
         return f'openclaw 同步失败：{e}'
 
 
-def _sync_anthropic_provider(base: str, key: str) -> str:
+def _sync_anthropic_provider(base: str, key: str, headers: dict | None = None) -> str:
     """把 Web 面板保存的 Anthropic 通道同步成 openclaw.json 里的 anthropic provider。
 
     bash setup.sh 用 oc_write_anthropic 写过同一块配置，但 Web 面板此前只更新 .env ——
@@ -2176,15 +3076,31 @@ def _sync_anthropic_provider(base: str, key: str) -> str:
         oc = _oc_config_path()
         if not oc.is_file():
             return ''
-        data = json.loads(oc.read_text(encoding='utf-8'))
+        data = json.loads(oc.read_text(encoding='utf-8-sig'))
         providers = data.setdefault('models', {}).setdefault('providers', {})
         prov = providers.get('anthropic')
         target_base = base or 'https://api.anthropic.com'
+        updated_headers = dict(prov.get('headers', {})) if isinstance(prov, dict) and isinstance(prov.get('headers'), dict) else None
+        if updated_headers is not None and key and prov.get('apiKey'):
+            old_key = prov['apiKey']
+            for name, value in list(updated_headers.items()):
+                if value == old_key:
+                    updated_headers[name] = key
+                elif isinstance(value, str) and value == f'Bearer {old_key}':
+                    updated_headers[name] = f'Bearer {key}'
+        if headers is not None:
+            updated_headers = updated_headers or {}
+            for name, value in headers.items():
+                for existing in list(updated_headers):
+                    if existing.lower() == name.lower():
+                        updated_headers.pop(existing)
+                updated_headers[name] = value
         # 早退判据必须把 api 一起算上：否则一个「baseUrl/apiKey 都对、但缺 api」的
         # 残缺 provider（旧版本 Web 面板写出来的就是这样）永远修不回来。
         if isinstance(prov, dict) and prov.get('baseUrl') == target_base \
                 and prov.get('api') == 'anthropic-messages' \
-                and (not key or prov.get('apiKey') == key):
+                and (not key or prov.get('apiKey') == key) \
+                and (updated_headers is None or prov.get('headers') == updated_headers):
             return ''
         new_prov = dict(prov) if isinstance(prov, dict) else {'models': []}
         new_prov['baseUrl'] = target_base
@@ -2197,6 +3113,8 @@ def _sync_anthropic_provider(base: str, key: str) -> str:
         new_prov.setdefault('timeoutSeconds', 600)
         if key:
             new_prov['apiKey'] = key
+        if updated_headers is not None:
+            new_prov['headers'] = updated_headers
         new_prov.setdefault('models', [])
         # 一次性迁移：更早的 Web 面板会把中转站写成一个名叫 relay 的 provider，但从来
         # 不给它填内容，primary 却指过去。本次若没拿到 key，就把 relay 里的捡回来，
@@ -2322,6 +3240,19 @@ async def api_settings_models_save(req: ModelSaveRequest):
             raise HTTPException(400, 'API Key 不能包含空白字符')
         if len(model) > 120 or len(base) > 300 or len(key) > 400:
             raise HTTPException(400, '字段过长，请检查')
+        from easel.model_config import validate_model_ref
+        try:
+            validate_model_ref(model)
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from None
+        if is_chat and slot == 'relay':
+            from easel.model_config import api_headers
+            try:
+                api_headers(key, _cur_env.get('EASEL_LLM_API_KEY_HEADER', 'api-key'),
+                            _cur_env.get('EASEL_LLM_API_KEY_PREFIX', ''),
+                            _cur_env.get('EASEL_LLM_ANTHROPIC_VERSION', '2023-06-01'))
+            except ValueError as error:
+                raise HTTPException(400, str(error)) from None
         # 改 Base URL 但把 Key 留空（留空=沿用旧 Key）＝ 把已存的真 Key 指向新地址，
         # 之后一次「连通性自测」就会把它当 Bearer 送到新地址去。换地址必须重填 Key。
         _be, _ke = _SLOT_ENV_KEYS.get(slot, ('', ''))
@@ -2431,7 +3362,10 @@ async def api_settings_models_save(req: ModelSaveRequest):
             # model 可能本来就是 provider/model 形式：anthropic 行的 model 直接取自
             # .env 的 CLAUDE_MODEL，而那个值按约定就写成 anthropic/claude-opus-4-7。
             # 无脑拼前缀会写出 anthropic/anthropic/claude-opus-4-7，主模型随即不可路由。
-            primary_ref = model if '/' in model else f'{pkey}/{model}'
+            # 自定义供应商的模型 ID 是上游原值，可能包含命名空间
+            # （如 LiteLLM 的 dashscope/qwen-*），必须保留并加上实际供应商。
+            primary_ref = (f'{pkey}/{model}' if slot == 'custom'
+                           else model if model.startswith(f'{pkey}/') else f'{pkey}/{model}')
     if not updates and not provider_updates and not primary_ref:
         raise HTTPException(400, '没有可保存的改动（key 留空表示不改）')
     if is_chat and direct:
@@ -2469,7 +3403,14 @@ async def api_settings_models_save(req: ModelSaveRequest):
             else:
                 sync_base = _cur_prov.get('anthropic', ('', ''))[0]
                 sync_key = ''
-            _an = _sync_anthropic_provider(sync_base, sync_key)
+            sync_headers = None
+            header_key = sync_key or _cur_prov.get('anthropic', ('', ''))[1]
+            if sync_slot == 'relay' and header_key:
+                from easel.model_config import api_headers
+                sync_headers = api_headers(header_key, effective_env.get('EASEL_LLM_API_KEY_HEADER', 'api-key'),
+                                           effective_env.get('EASEL_LLM_API_KEY_PREFIX', ''),
+                                           effective_env.get('EASEL_LLM_ANTHROPIC_VERSION', '2023-06-01'))
+            _an = _sync_anthropic_provider(sync_base, sync_key, sync_headers)
             if _an:
                 note = f'{note}；{_an}' if note else _an
     resp = {"ok": True, "note": note}
@@ -2555,7 +3496,7 @@ def _set_openclaw_primary(primary_ref: str) -> str:
         oc = _oc_config_path()
         if not oc.is_file():
             return 'openclaw.json 不存在，请先运行 bash setup.sh'
-        data = json.loads(oc.read_text(encoding='utf-8'))
+        data = json.loads(oc.read_text(encoding='utf-8-sig'))
         ref = data.setdefault('agents', {}).setdefault('defaults', {}).setdefault('model', {})
         if ref.get('primary') == primary_ref:
             return ''
@@ -2579,7 +3520,7 @@ def _declare_anthropic_provider(base: str) -> str:
         oc = _oc_config_path()
         if not oc.is_file():
             return 'openclaw.json 不存在，请先运行 bash setup.sh'
-        data = json.loads(oc.read_text(encoding='utf-8'))
+        data = json.loads(oc.read_text(encoding='utf-8-sig'))
         providers = data.setdefault('models', {}).setdefault('providers', {})
         prov = providers.get('anthropic')
         if isinstance(prov, dict) and prov.get('baseUrl') == base:
@@ -2793,6 +3734,11 @@ class ChatRequest(BaseModel):
     model: str | None = None
 
 
+class WarmRequest(BaseModel):
+    """打开对话时的预热请求：只带会话 ID。"""
+    sessionId: str
+
+
 def _attachment_scope(session_id: str) -> str:
     """Map a browser session to a filesystem-safe, non-reversible inbox scope."""
     value = session_id.strip()
@@ -2848,7 +3794,24 @@ def _chat_message(req: ChatRequest) -> str:
         message = f"{message}\n\n{context}" if message else context
     if not message:
         raise HTTPException(400, "消息不能为空")
-    return chat_turn_message(message, req.persona)
+    return _publishing_message(chat_turn_message(message, req.persona))
+
+
+def _codex_images(req: ChatRequest) -> tuple[str, ...]:
+    if not req.attachments:
+        return ()
+    _attachment_context(req)
+    # Other formats remain in the attachment manifest for skill/tool handling.
+    images = []
+    scope_root = OUTPUTS_DIR.resolve() / "_inbox" / _attachment_scope(req.sessionId or "")
+    for item in req.attachments:
+        if Path(item.path).suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp", ".gif"}:
+            continue
+        path = _safe_output_target(item.path)
+        if scope_root not in path.parents:
+            raise HTTPException(403, "图片附件链接超出当前会话范围")
+        images.append(str(path))
+    return tuple(dict.fromkeys(images))
 
 
 def _direct_chat_content(req: ChatRequest) -> tuple[str | list, str]:
@@ -3280,17 +4243,100 @@ def _job_event_file(turn_id: str) -> Path:
     return SESSIONS_DIR / "jobs" / f"{safe}.jsonl"
 
 
+def _job_timing_file(turn_id: str) -> Path:
+    """Metadata-only phase timings; kept out of the browser's SSE replay stream."""
+    return _job_event_file(turn_id).with_suffix(".timing.jsonl")
+
+
+_JOB_TIMING_RETENTION_SECONDS = 3600
+_JOB_TIMING_LAST_SWEEP = 0.0
+
+
+def _append_job_timing(path: Path, records: list[dict]) -> None:
+    """Append only whitelisted numeric/hash metadata; never accept message payloads."""
+    lines = []
+    for record in records:
+        event = record.get("event")
+        elapsed_ms = record.get("elapsed_ms")
+        session_hash = record.get("session_hash")
+        if (not isinstance(event, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", event)
+                or type(elapsed_ms) is not int or elapsed_ms < 0
+                or not isinstance(session_hash, str)
+                or not re.fullmatch(r"[0-9a-f]{16}", session_hash)):
+            continue
+        safe = {"event": event, "elapsed_ms": elapsed_ms, "session_hash": session_hash}
+        byte_count = record.get("bytes")
+        if type(byte_count) is int and byte_count >= 0:
+            safe["bytes"] = byte_count
+        lines.append(json.dumps(safe, ensure_ascii=False) + "\n")
+    if not lines:
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as stream:
+            stream.writelines(lines)
+            stream.flush()
+    except OSError:
+        pass
+
+
+def _remove_job_timing(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _schedule_job_timing_cleanup(path: Path) -> None:
+    """Keep diagnostics briefly, then clean them even if the browser disconnected."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    loop.call_later(_JOB_TIMING_RETENTION_SECONDS, _remove_job_timing, path)
+
+
+def _sweep_job_timing_files(*, force: bool = False) -> None:
+    """Bound files left by a process restart; at most one directory scan per five minutes."""
+    global _JOB_TIMING_LAST_SWEEP
+    now = time.monotonic()
+    if not force and now - _JOB_TIMING_LAST_SWEEP < 300:
+        return
+    _JOB_TIMING_LAST_SWEEP = now
+    cutoff = time.time() - _JOB_TIMING_RETENTION_SECONDS
+    for path in (SESSIONS_DIR / "jobs").glob("*.timing.jsonl"):
+        try:
+            if path.stat().st_mtime <= cutoff:
+                path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def _read_job_events(turn_id: str, after: int = 0) -> list[dict]:
     path = _job_event_file(turn_id)
     if not path.is_file():
         return []
     events = []
     try:
-        for line in path.read_text(encoding="utf-8").splitlines():
-            event = json.loads(line)
-            if int(event.get("id", 0)) > after:
-                events.append(event)
-    except (OSError, ValueError, json.JSONDecodeError):
+        # Read/decode each record separately: a concurrent append can end in
+        # partial JSON or even half a UTF-8 character. Keep valid records and
+        # retry the incomplete tail on the next read without changing the log.
+        with path.open("rb") as stream:
+            for line in stream:
+                try:
+                    event = json.loads(line)
+                except (ValueError, UnicodeError):
+                    continue
+                if not isinstance(event, dict):
+                    continue
+                event_id = event.get("id")
+                if (type(event_id) is not int or event_id <= 0
+                        or not isinstance(event.get("event"), str)
+                        or not event["event"]):
+                    continue
+                if event_id > after:
+                    events.append(event)
+    except OSError:
         return []
     return events
 
@@ -3345,8 +4391,13 @@ _DIRECT_CHAT_TASKS: set = set()
 
 # 正在跑的对话 openclaw 进程（sk→proc），供用户**显式「停止」**终止；断线**不**经此路径（断线不杀）。
 _RUNNING_CHAT: dict = {}
+# 正在预热的会话（打开对话就拉起 agy）。对话若在这几秒里发来，提示语要说得准确。
+_WARMING: set = set()
 # 被用户显式停止的会话 key：supervisor 据此把本轮当作正常「已停止」收尾（不报「被中断」、释放会话锁）。
 _STOPPED_CHAT: set = set()
+# 还在跑的轮次（turn_id）。断线续接靠它判断「这一轮还有人管吗」：服务重启/进程被杀时
+# 轮次来不及写收尾事件，续接端如果只盯日志文件，就会永远等一个不会再长的文件。
+_LIVE_TURNS: set = set()
 _HARNESS_TASKS: set = set()
 _HARNESS_QUESTIONS: dict = {}
 
@@ -3382,8 +4433,217 @@ async def _harness_ask(sk: str, questions: list[dict], emit) -> dict:
         _HARNESS_QUESTIONS.pop(identifier, None)
 
 
+async def _agent_warm_state(sk: str, runtime: str) -> bool:
+    """这一轮是否已经有热进程。只读判断：绝不为了回答而拉起 agent。"""
+    if runtime != "acp" or not sk:
+        return False
+    try:
+        status = getattr(harnesses.adapter(runtime), "status", None)
+        if status is None:
+            return False
+        record = harness_store.binding(SESSIONS_DIR, sk)
+        native_id = record.get("native_id", "")
+        if not native_id:
+            return False
+        config = _harness_settings()
+        env = {**read_settings(ENV_FILE), **_proxy_env(), "EASEL_AGENT_RUNTIME": runtime,
+               "EASEL_ROOT": str(PROJECT_ROOT)}
+        request = RunRequest("", PROJECT_ROOT, env, native_id,
+                             config["models"].get(runtime, ""), config["sandbox"], 10,
+                             session_key=sk,
+                             codex_auto_approve=config.get("codex_auto_approve", False))
+        return bool(await asyncio.wait_for(status(request), 3))
+    except Exception:
+        return False
+
+
+# 工具名的中文说法：自动暂停和心跳里要写「最后在做：运行命令「pytest」」，
+# 直接甩 run_command 出来等于没说。前端 ThinkProgress 有自己的同名映射，两边各自维护。
+_TOOL_WORDS = {
+    "run_command": "运行命令", "view_file": "读文件", "read_file": "读文件",
+    "list_dir": "看目录", "grep_search": "搜代码", "search_web": "上网搜",
+    "write_to_file": "写文件", "replace": "改文件", "multi_replace": "改文件",
+    "sed_file": "改文件", "notebook_edit": "改笔记", "invoke_subagent": "派子任务",
+    "generate_image": "生成图片", "capture_browser_screenshot": "截图", "finish": "收尾",
+}
+
+
+def _stall_seconds() -> int:
+    """多久一点动静都没有就提醒一次。默认 5 分钟，可用 EASEL_STALL_SECONDS 调。
+
+    注意：这个阈值只决定「什么时候提醒」，不决定「什么时候停」——见
+    _stall_kill_seconds()。
+    """
+    raw = (os.environ.get("EASEL_STALL_SECONDS") or "").strip()
+    try:
+        return max(60, int(float(raw)))
+    except (TypeError, ValueError):
+        return 300
+
+
+def _stall_kill_seconds() -> int:
+    """沉默多久才真的掐断这一轮。默认 0 = 永不自动停，交给用户点停止。
+
+    生图、多镜合成这类一步跑十几分钟很正常：命令在跑的时候后端收不到任何事件，
+    以前 5 分钟就 terminate，等于每轮都把长任务切在同一处。要恢复旧行为
+    （到点自动停）就设 EASEL_STALL_KILL_SECONDS，比如 1800 = 半小时。
+    """
+    raw = (os.environ.get("EASEL_STALL_KILL_SECONDS") or "").strip()
+    try:
+        return max(0, int(float(raw)))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _outputs_since(since: float, budget: float = 0.4) -> tuple[int, str]:
+    """这段时间 outputs/ 里写出了多少新文件、最新那个叫什么。
+
+    生图到底在不在出东西，这个比 CPU 更说明问题：一条命令在等接口时 CPU 接近 0，
+    但只要还在出图，输出目录就会不断有新文件。
+    """
+    root = PROJECT_ROOT / "outputs"
+    count, newest, name = 0, 0.0, ""
+    began = time.monotonic()
+    try:
+        for dirpath, _dirs, files in os.walk(root):
+            if time.monotonic() - began > budget:
+                break
+            for fn in files:
+                if time.monotonic() - began > budget:
+                    break
+                try:
+                    mt = os.stat(os.path.join(dirpath, fn)).st_mtime
+                except OSError:
+                    continue
+                if mt >= since:
+                    count += 1
+                    if mt > newest:
+                        newest, name = mt, fn
+    except Exception:  # noqa: BLE001
+        return 0, ""
+    return count, name
+
+
+def _probe_work(turn_start: float, previous: dict | None,
+                root_pid: int | None = None) -> tuple[str, dict]:
+    """看一眼这一轮的命令进程到底在干什么，供「N 分钟没动静」的汇报用。
+
+    「没动静」有两种：一种是在等生图/合成接口返回（一条命令跑十几分钟很正常），
+    一种是真卡死。光数事件分不出来，所以直接看进程：还活着吗、这段时间吃没吃
+    CPU、有没有挂着网络连接。返回一句人话 + 本次采样，下次采样用来算增量。
+    """
+    try:
+        import psutil
+    except Exception:  # noqa: BLE001
+        return "（环境里没有 psutil，看不出进程状态）", previous or {}
+    now = time.time()
+    try:
+        rooted = psutil.Process(root_pid or os.getpid()).children(recursive=True)
+    except Exception:  # noqa: BLE001
+        rooted = []
+    fresh: list[tuple] = []
+    for p in rooted:
+        try:
+            if p.create_time() < turn_start - 120:
+                continue          # 这一轮之前就在跑的常驻进程（网关、浏览器）不算
+            cmd = " ".join(p.cmdline())
+        except Exception:  # noqa: BLE001
+            continue
+        if cmd:
+            fresh.append((p, cmd))
+    if not fresh:
+        return ("没看到这一轮的命令进程——可能已经退出，或者它跑在别的服务里，"
+                "外面看不到内部状态。"), {}
+    # 挑「正在干活」的那个：带 skills 的优先；同样符合时取最早起来的那个——
+    # 静默 5 分钟时真正卡住的是那条长命令，不是刚起来又马上退出的短脚本。
+    fresh.sort(key=lambda item: item[0].create_time())
+    # 外壳（powershell/cmd）也带 skills 字样但不是干活的，先只要真正的执行器
+    runners = [pc for pc in fresh
+               if pc[0].name().lower() in ("python.exe", "python", "node.exe", "node",
+                                           "agy.exe", "agy")]
+    pool = [pc for pc in runners if "skills" in pc[1]] or runners or fresh
+    proc, cmd = pool[0]
+    try:
+        name, pid = proc.name(), proc.pid
+        ran = now - proc.create_time()
+        cpu_total = 0.0
+        for p, _ in fresh:
+            try:
+                t = p.cpu_times()
+                cpu_total += t.user + t.system
+            except Exception:  # noqa: BLE001
+                continue
+        try:
+            conns = proc.net_connections(kind="inet")
+            net = sum(1 for c in conns if c.status == psutil.CONN_ESTABLISHED)
+        except Exception:  # noqa: BLE001
+            net = -1
+    except Exception:  # noqa: BLE001
+        return "进程刚刚退出了，看不到状态。", {}
+    ran_txt = (f"{int(ran // 60)} 分 {int(ran % 60)} 秒" if ran >= 60 else f"{int(ran)} 秒")
+    parts = [f"进程 {name}（PID {pid}）还在，已跑 {ran_txt}"]
+    since = previous["t"] if previous and previous.get("t") else turn_start
+    wrote, newest = _outputs_since(since)
+    span = max(1.0, now - since)
+    span_txt = f"{int(span // 60)} 分钟" if span >= 60 else f"{int(span)} 秒"
+    parts.append(f"最近 {span_txt}写出 {wrote} 个文件" + (f"（最新 {newest}）" if newest else ""))
+    if previous and previous.get("cpu") is not None:
+        used = max(0.0, cpu_total - previous["cpu"])
+        parts.append(f"这些进程一共用了 {used:.1f} 秒 CPU")
+        if net > 0:
+            parts.append(f"还挂着 {net} 条网络连接")
+        if wrote > 0:
+            parts.append("在出东西，不像卡死")
+        elif used >= span * 0.15:
+            parts.append("在算东西，不像卡死")
+        elif net > 0:
+            parts.append("在等接口返回，不像卡死")
+        else:
+            parts.append("既没写出文件也没在算，可能卡住了，也可能在等重试")
+    else:
+        parts.append(f"累计用了 {cpu_total:.1f} 秒 CPU")
+        if net > 0:
+            parts.append(f"挂着 {net} 条网络连接")
+    tail = " ".join(cmd.split())
+    if "skills" in tail:
+        tail = tail[tail.index("skills"):]     # 只留有用的那截，别把整条解释器路径甩出来
+    if len(tail) > 72:
+        tail = "…" + tail[-72:]
+    if tail:
+        parts.append(f"命令：{tail}")
+    return "；".join(parts) + "。", {"t": now, "cpu": cpu_total, "pid": pid}
+
+
+def _progress_words(kind: str, text: str, previous: str) -> str:
+    """把一条进度事件说成大白话，供「最后在做：…」使用。拿不准就沿用上一句。"""
+    if kind == "token":
+        return "正在写回复"
+    if kind == "thinking":
+        return "正在想"
+    if kind == "progress":
+        return "正在输出"
+    if kind == "activity":
+        words = " ".join(str(text).split())
+        return words[:60] if words else previous
+    if kind == "steps":
+        try:
+            steps = json.loads(text).get("steps") or []
+        except (TypeError, ValueError, AttributeError):
+            return previous
+        if not steps:
+            return previous
+        last = steps[-1] if isinstance(steps[-1], dict) else {}
+        name = str(last.get("name") or "")
+        word = _TOOL_WORDS.get(name) or ("浏览器操作" if name.startswith("browser") else name or "工具")
+        detail = " ".join(str(last.get("detail") or "").split())[:60]
+        doing = "正在" if last.get("status") == "running" else "刚做完"
+        return f"{doing}{word}「{detail}」" if detail else f"{doing}{word}"
+    return previous
+
+
 async def _run_harness_chat(req: ChatRequest, sk: str, message: str, runtime: str,
-                            config: dict, emit, timeout: int = TIMEOUT_CHAT, *, interactive=True) -> str:
+                            config: dict, emit, timeout: int = TIMEOUT_CHAT, *, interactive=True,
+                            timing=None, run: DirectChatRun | None = None) -> str:
     pk = f"web:{sk}"
     turn_id = req.turnId or uuid.uuid4().hex
     full_text: list[str] = []
@@ -3394,25 +4654,58 @@ async def _run_harness_chat(req: ChatRequest, sk: str, message: str, runtime: st
     xlock = _CrossProcLock(sk)
     acquired = False
     claimed = False
+    dispatched = False
     locked = False
     proc = _HarnessProc()
     task = asyncio.current_task()
     _HARNESS_TASKS.add(task)
 
+    # 「卡住」看门狗的状态：多久没动静、最后在干什么、是不是在等用户点确认。
+    # 只在流式对话里生效：发布/制作那些交互式之外的调用可能本来就要安静跑很久。
+    stall_seconds = _stall_seconds()
+    turn_start = time.time()
+    watch = {"at": time.monotonic(), "what": "刚起步", "waiting": 0, "auto": False,
+             "next_report": 0.0, "probe": None, "steps_key": "", "saw_steps": 0}
+
     def receive(kind, text):
+        if (timing is not None and runtime == "acp" and kind == "activity"
+                and text == "🧠 agent 已就绪，正在等模型回话…"):
+            timing("acp_ready")
         safe = _scrub_secrets(text)
         if kind == "token":
             full_text.append(safe)
+        fresh = True
+        if kind == "steps":
+            # 同一批步骤反复推（几十秒一次、内容一字不改）不算「有进展」：
+            # 只看事件来没来会漏掉「一直在原地做同一件事」这种假活——实测就是这样
+            # 拖了半小时，界面上一直在动，其实寸步没走。
+            fresh = safe != watch["steps_key"]
+            watch["steps_key"] = safe
+            if fresh:
+                watch["saw_steps"] += 1
+        if fresh and kind in ("token", "thinking", "activity", "progress", "steps"):
+            watch["at"] = time.monotonic()
+            watch["what"] = _progress_words(kind, safe, watch["what"])
+            watch["next_report"] = 0.0   # 又有进展了，下次沉默重新汇报
+            watch["probe"] = None
         emit(kind, safe)
 
     async def ask(questions):
         if not interactive:
             raise HarnessError("此操作需要权限确认，请在流式对话中执行并确认权限")
-        return await _harness_ask(sk, questions, receive)
+        # 等用户点确认不算卡住：这时候掐掉，确认框永远答不上来。
+        watch["waiting"] += 1
+        watch["at"] = time.monotonic()
+        try:
+            return await _harness_ask(sk, questions, receive)
+        finally:
+            watch["waiting"] -= 1
+            watch["at"] = time.monotonic()
 
     try:
         if lock.locked():
-            emit("activity", "这个会话上一条还在运行，等待完成…")
+            emit("activity", "⏳ 正在预热 agent，马上开始…" if sk in _WARMING
+                 else "这个会话上一条还在运行，等待完成…")
         await lock.acquire()
         locked = True
         deadline = time.monotonic() + min(timeout, 300)
@@ -3423,11 +4716,17 @@ async def _run_harness_chat(req: ChatRequest, sk: str, message: str, runtime: st
                 await asyncio.sleep(0.2)
         if not acquired:
             raise HarnessError("此会话正在另一个窗口运行，请稍后再试")
+        if timing is not None:
+            timing("session_lock_acquired")
         if _chat_backend(sk) != runtime:
             raise HarnessError("底座已切换，请使用新对话重试")
+        if runtime == "codex" and _CODEX_LOGIN.busy:
+            raise HarnessError("请先在设置中完成 Codex 账号操作，再发送消息")
         record = harness_store.binding(SESSIONS_DIR, sk)
         native_id = record.get("native_id", "")
         harness_store.bind(SESSIONS_DIR, sk, runtime, native_id)
+        if run is not None:
+            await run.transition("running")
         _STOPPED_CHAT.discard(sk)
         proc._task = task
         _RUNNING_CHAT[sk] = proc
@@ -3437,15 +4736,79 @@ async def _run_harness_chat(req: ChatRequest, sk: str, message: str, runtime: st
                "EASEL_ROOT": str(PROJECT_ROOT)}
         request = RunRequest(message, PROJECT_ROOT, env, native_id,
                              config["models"].get(runtime, ""), config["sandbox"], timeout,
-                             session_key=sk, codex_auto_approve=config.get("codex_auto_approve", False))
-        await asyncio.wait_for(harnesses.adapter(runtime).run(
-            request, receive, ask,
-            lambda identifier: harness_store.bind(SESSIONS_DIR, sk, runtime, identifier)), timeout)
-        clean_end = True
-        reason = "completed"
+                             session_key=sk, codex_auto_approve=config.get("codex_auto_approve", False),
+                             codex_effort=config.get("codex_effort", ""),
+                             images=_codex_images(req) if runtime == "codex" else ())
+        kill_seconds = _stall_kill_seconds()
+
+        async def watchdog():
+            """没动静先只提醒，默认不掐断。
+
+            生图、多镜合成这类一步跑十几分钟是常态：命令在跑的时候后端收不到任何
+            事件，沉默不代表卡死。以前 5 分钟就 terminate，长任务每一轮都被切在
+            同一处。现在到点只发一条提醒（前端另有 30 秒一次的心跳），停不停由用户
+            点「停止」决定；只有显式配了 EASEL_STALL_KILL_SECONDS > 0 才恢复自动停。
+            """
+            while True:
+                await asyncio.sleep(5)
+                if watch["waiting"] or watch["auto"]:
+                    continue
+                silent = time.monotonic() - watch["at"]
+                if silent < stall_seconds:
+                    continue
+                if kill_seconds and silent >= kill_seconds:
+                    watch["auto"] = True
+                    note = (
+                        f"⏸️ 已自动暂停：连续 {int(silent // 60)} 分钟没有任何新动静"
+                        f"（最后在做：{watch['what']}）。agent 多半卡在等一个不会回来的响应"
+                        "——模型断流、那条命令一直不返回，或者网络断了，继续等也不会自己好。"
+                        "要不要你处理：需要。这一轮已经停了，直接再发一次就行；"
+                        "如果又停在同一处，换个模型，或者先手动确认那一步能不能正常跑。")
+                    full_text.append("\n\n" + note)
+                    emit("error", note)
+                    proc.terminate()
+                    continue
+                if silent >= watch["next_report"]:
+                    # 不是干说一句「还在跑」：真去看进程还活着没、吃没吃 CPU、
+                    # 有没有挂着网络连接，让用户自己能判断是该继续等还是停。
+                    report, watch["probe"] = await asyncio.to_thread(
+                        _probe_work, turn_start, watch["probe"])
+                    watch["next_report"] = silent + stall_seconds
+                    note = (f"⏳ 已经 {int(silent // 60)} 分钟没有新动静"
+                            f"（最后在做：{watch['what']}）。{report}"
+                            "不会自动停；要停就点停止，继续等也行。")
+                    full_text.append("\n\n" + note)
+                    emit("activity", note)
+
+        watchdog_task = (asyncio.create_task(watchdog(), name="easel-chat-stall-watchdog")
+                         if interactive else None)
+        try:
+            adapter = harnesses.adapter(runtime)
+            dispatched = True
+            await asyncio.wait_for(adapter.run(
+                request, receive, ask,
+                lambda identifier: harness_store.bind(SESSIONS_DIR, sk, runtime, identifier)), timeout)
+            clean_end = True
+            reason = "completed"
+            # 兜底：一轮「正常结束」却既没有正文、也没有任何动作，几乎都是上游出了问题
+            # （额度用完、登录失效、模型报错）。不吭声的话界面上就是一条空回复，
+            # 用户只知道「问了不回复」，查半天都查不到原因。
+            if interactive and not "".join(full_text).strip() and not watch["saw_steps"]:
+                silent = ("agent 这一轮什么都没回：没有文字，也没有任何动作。"
+                          "最常见的是模型额度用完、登录失效，或者上游报错；"
+                          "换个模型再试，或者先看看设置里的额度/登录状态。")
+                full_text.append("\n\n" + silent)
+                emit("error", silent)
+        finally:
+            if watchdog_task is not None:
+                watchdog_task.cancel()
+                await asyncio.gather(watchdog_task, return_exceptions=True)
     except asyncio.CancelledError:
-        reason = "stopped" if sk in _STOPPED_CHAT else "shutdown"
-        emit("activity", "已停止" if reason == "stopped" else "服务关闭，本轮已取消")
+        if watch["auto"]:
+            reason = "stalled"        # 原因已经以 error 事件说明，不再补一句「已停止」
+        else:
+            reason = "stopped" if sk in _STOPPED_CHAT else "shutdown"
+            emit("activity", "已停止" if reason == "stopped" else "服务关闭，本轮已取消")
     except asyncio.TimeoutError:
         reason = "timeout"
         error_message = "Agent 执行超时，已终止本轮进程"
@@ -3457,24 +4820,42 @@ async def _run_harness_chat(req: ChatRequest, sk: str, message: str, runtime: st
         error_message = "Agent 执行失败，请检查本机 CLI、登录和模型配置"
         emit("error", error_message)
     finally:
-        if claimed:
-            snapshot = "".join(full_text) + (f"\n\n❌ {error_message}" if error_message else "")
-            _save_turn(pk, "done", snapshot, {
-                "turn_id": turn_id, "runtime": runtime,
-                "clean_end": clean_end, "stop_reason": reason})
-        proc.finish()
-        if _RUNNING_CHAT.get(sk) is proc:
-            _RUNNING_CHAT.pop(sk, None)
-        if claimed:
-            _STOPPED_CHAT.discard(sk)
-        xlock.release()
-        if locked:
-            lock.release()
-        _HARNESS_TASKS.discard(task)
+        try:
+            if run is not None:
+                # A cancelled RPC/process does not prove that a remote tool
+                # stopped. Only a normal adapter completion confirms success.
+                state = ("succeeded" if clean_end else "unknown" if dispatched else
+                         "cancelled" if reason in ("stopped", "shutdown") else "failed")
+                if state == "unknown" and not error_message:
+                    emit("error", "本地执行已结束，但远端工具结果尚未确认；请核验已有结果，勿重复提交")
+                try:
+                    await run.transition(state)
+                except (OSError, sqlite3.Error, UnsupportedSchema, RunConflict):
+                    emit("error", "任务终态未能保存，请保留数据并核验任务状态")
+        finally:
+            try:
+                if claimed:
+                    snapshot = "".join(full_text) + (f"\n\n❌ {error_message}" if error_message else "")
+                    _save_turn(pk, "done", snapshot, {
+                        "turn_id": turn_id, "runtime": runtime,
+                        "clean_end": clean_end, "stop_reason": reason})
+            finally:
+                # A failed claim must never replace another turn's snapshot;
+                # failed snapshot/ledger writes must never leak either lock.
+                proc.finish()
+                if _RUNNING_CHAT.get(sk) is proc:
+                    _RUNNING_CHAT.pop(sk, None)
+                if claimed:
+                    _STOPPED_CHAT.discard(sk)
+                xlock.release()
+                if locked:
+                    lock.release()
+                _HARNESS_TASKS.discard(task)
     return "".join(full_text)
 
 
-async def _run_direct_chat(req: ChatRequest, sk: str, content, system: str, emit) -> str:
+async def _run_direct_chat(req: ChatRequest, sk: str, content, system: str, emit,
+                           *, run: DirectChatRun | None = None) -> str:
     """Run one API turn with the same stop/recovery/session locking as Gateway chat."""
     pk = f"web:{sk}"
     turn_id = req.turnId or uuid.uuid4().hex
@@ -3513,6 +4894,8 @@ async def _run_direct_chat(req: ChatRequest, sk: str, content, system: str, emit
                 or (OPENCLAW_SESSIONS_DIR / f"{_openclaw_session_id(sk)}.jsonl").is_file()
                 or (OPENCLAW_SESSIONS_DIR / f"{_openclaw_session_id(pk)}.jsonl").is_file()):
             raise DirectAPIError("此会话属于 OpenClaw，请新建会话使用 API 直连")
+        if run is not None:
+            await run.transition("running")
         _save_turn(pk, "running", "", {"turn_id": turn_id})
         claimed = True
         proc._task = asyncio.current_task()
@@ -3542,14 +4925,26 @@ async def _run_direct_chat(req: ChatRequest, sk: str, content, system: str, emit
     except OSError:
         error_message = "会话历史保存失败，请检查项目 outputs 目录权限"
         emit("error", error_message)
+    except (sqlite3.Error, RunConflict, UnsupportedSchema):
+        error_message = "任务状态保存失败或此会话仍有未核验的任务，请检查后重试"
+        emit("error", error_message)
     finally:
         proc.finish()
         snapshot = "".join(full_text) + (f"\n\n❌ {error_message}" if error_message else "")
         try:
-            if claimed:
-                _save_turn(pk, "done", snapshot, {
-                    "turn_id": turn_id, "clean_end": clean_end, "stop_reason": reason,
-                })
+            try:
+                if run is not None:
+                    state = ("cancelled" if reason in ("user_stopped", "cancelled")
+                             else "succeeded" if clean_end else "failed")
+                    try:
+                        await run.transition(state)
+                    except (OSError, sqlite3.Error, RunConflict, UnsupportedSchema):
+                        emit("error", "任务结束状态保存失败，请核验执行结果；不会自动重试")
+            finally:
+                if claimed:
+                    _save_turn(pk, "done", snapshot, {
+                        "turn_id": turn_id, "clean_end": clean_end, "stop_reason": reason,
+                    })
         finally:
             if _RUNNING_CHAT.get(sk) is proc:
                 _RUNNING_CHAT.pop(sk, None)
@@ -3577,32 +4972,121 @@ async def api_chat_last(session_id: str, turn_id: str | None = None):
         return {"status": "none", "text": ""}
 
 
+@app.post("/api/chat/warm")
+async def api_chat_warm(req: WarmRequest):
+    """预热并绑定同一个 ACP 会话；不发送 prompt，也不阻塞输入框。
+
+    新会话在第一次 focus/输入时创建 native id。会话锁内会重读绑定，重复或并发
+    focus 都复用已经创建的会话；失败可由下一次 focus 安全重试。
+    """
+    sk = (req.sessionId or "").strip()
+    if not sk or len(sk) > 256:
+        raise HTTPException(400, "无效的会话标识")
+    try:
+        runtime = _chat_backend(sk)
+    except HTTPException:
+        return {"warmed": False, "reason": "invalid"}
+    # 只对自家 ACP 适配器做预热；codex / opencode / openclaw 的常驻策略各自不同。
+    if runtime != "acp":
+        return {"warmed": False, "reason": "runtime"}
+    if sk in _RUNNING_CHAT:
+        return {"warmed": False, "reason": "busy"}
+    adapter = harnesses.adapter(runtime)
+    warm = getattr(adapter, "warm", None)
+    if warm is None:
+        return {"warmed": False, "reason": "unsupported"}
+    # 和真实对话共用同一把会话锁：预热期间来的消息会等它，而不是另建原生会话。
+    lock = _session_lock(sk)
+    xlock = _CrossProcLock(sk)
+    locked = False
+    try:
+        try:
+            await asyncio.wait_for(lock.acquire(), 1)
+            locked = True
+        except (asyncio.TimeoutError, TimeoutError):
+            return {"warmed": False, "reason": "busy"}
+        _WARMING.add(sk)
+        # Nonblocking like the send path. Keeping this synchronous also avoids a
+        # cancelled executor worker acquiring an OS lock after its owner exited.
+        if not xlock.acquire(0):
+            return {"warmed": False, "reason": "busy"}
+        # Re-read only after owning both locks: another focus may have completed
+        # session/new and persisted the binding while this request was waiting.
+        if _chat_backend(sk) != runtime:
+            return {"warmed": False, "reason": "invalid"}
+        record = harness_store.binding(SESSIONS_DIR, sk)
+        native_id = record.get("native_id", "")
+        harness_store.bind(SESSIONS_DIR, sk, runtime, native_id)
+        config = _harness_settings()
+        env = {**read_settings(ENV_FILE), **_proxy_env(), "EASEL_AGENT_RUNTIME": runtime,
+               "EASEL_ROOT": str(PROJECT_ROOT)}
+        request = RunRequest("", PROJECT_ROOT, env, native_id,
+                             config["models"].get(runtime, ""), config["sandbox"], 60,
+                             session_key=sk,
+                             codex_auto_approve=config.get("codex_auto_approve", False))
+        await asyncio.wait_for(warm(
+            request, lambda identifier: harness_store.bind(SESSIONS_DIR, sk, runtime, identifier)), 30)
+        return {"warmed": True}
+    except asyncio.TimeoutError:
+        return {"warmed": False, "reason": "timeout"}
+    except Exception as error:
+        return {"warmed": False, "reason": _scrub_secrets(str(error))[:160]}
+    finally:
+        _WARMING.discard(sk)
+        xlock.release()
+        if locked:
+            lock.release()
+
+
 @app.get("/api/chat/jobs/{turn_id}/stream")
 async def api_chat_job_stream(turn_id: str, after: int = 0):
     """Replay missed events, then tail this turn until its terminal event arrives."""
     # A stale browser-side pendingTurnId must fail promptly instead of receiving
     # heartbeats forever. The frontend can then recover from the final snapshot.
     if not _job_event_file(turn_id).is_file():
-        raise HTTPException(404, "对话任务记录不存在或已失效")
+        # Admission can commit before the supervisor creates its event log.
+        # A missing log does not authorize resubmission of an admitted request.
+        status = await api_chat_job_status(turn_id)
+        if status["tracking"] != "persisted":
+            raise HTTPException(404, "对话任务记录不存在或已失效")
 
     async def events():
         cursor = max(0, after)
         idle_since = time.monotonic()
+        # 日志最后一次「真的长过」的时间。ping 会重置 idle_since（那是保活用），
+        # 判断轮次死活必须用这个不被 ping 影响的计时。
+        still_since = time.monotonic()
+        checked_at = 0.0
+        replayed_text = ""
         while True:
             batch = _read_job_events(turn_id, cursor)
             if batch:
                 idle_since = time.monotonic()
+                still_since = time.monotonic()
                 for event in batch:
                     cursor = int(event["id"])
+                    if event["event"] == "done":
+                        try:
+                            status = await api_chat_job_status(turn_id)
+                            uncertain = status["tracking"] == "persisted" and status["state"] != "succeeded"
+                        except HTTPException:
+                            uncertain = True
+                        if uncertain:
+                            yield {"event": "error", "data": json.dumps(
+                                "任务没有已确认的成功记录；请核验任务状态，不会自动重试", ensure_ascii=False)}
+                            return
                     raw = event.get("data")
+                    if event["event"] == "token" and isinstance(raw, str):
+                        replayed_text += raw
                     # job 日志里 question / steps 的 data 已是序列化 JSON 字符串（实时流
                     # forward() 对它们原样透传），这里若再 json.dumps 会双层转义 → 前端
                     # JSON.parse 拿到字符串而非对象：
                     #   · ask_user 选项卡片渲染成空壳
                     #   · steps 的 Array.isArray(payload.steps) 恒 false → 工具流水整段丢失
                     #     （表现就是「只有正在思考和时间」）。
-                    # 因此这两类按实时流规则原样透传，其余事件存原文/dict 继续 dumps。
-                    if event["event"] in ("question", "steps") and isinstance(raw, str):
+                    # 因此这几类按实时流规则原样透传，其余事件存原文/dict 继续 dumps。
+                    # question_closed 同理（上游 10-25 修复：问题关闭事件也走原文透传）。
+                    if event["event"] in ("question", "steps", "question_closed") and isinstance(raw, str):
                         data_out = raw
                     else:
                         data_out = json.dumps(raw, ensure_ascii=False)
@@ -3614,6 +5098,41 @@ async def api_chat_job_stream(turn_id: str, after: int = 0):
                     if event["event"] in ("done", "error"):
                         return
             else:
+                # A crash may occur after terminal commit but before the done
+                # event. Inspect metadata only after draining the event log.
+                if time.monotonic() - checked_at >= 1:
+                    checked_at = time.monotonic()
+                    try:
+                        status = await api_chat_job_status(turn_id)
+                    except HTTPException as error:
+                        if error.status_code != 404:
+                            yield {"event": "error", "data": json.dumps(
+                                "任务状态暂不可读取；请保留已有结果并稍后核验，不会自动重试", ensure_ascii=False)}
+                            return
+                    else:
+                        if status["tracking"] == "persisted" and status["state"] not in ("queued", "running"):
+                            if status["state"] == "succeeded":
+                                if after <= 0:
+                                    saved = await api_chat_last(status["session_id"], turn_id)
+                                    if saved.get("status") == "done" and saved.get("text"):
+                                        if not saved["text"].startswith(replayed_text):
+                                            yield {"event": "error", "data": json.dumps(
+                                                "保存结果与回放内容不一致，请核验已有结果；不会自动重试", ensure_ascii=False)}
+                                            return
+                                        missing = saved["text"][len(replayed_text):]
+                                        if missing:
+                                            yield {"event": "token", "data": json.dumps(missing, ensure_ascii=False)}
+                                    elif not replayed_text:
+                                        yield {"event": "error", "data": json.dumps(
+                                            "任务已结束，但没有可恢复的完整结果；请检查已保存的产物", ensure_ascii=False)}
+                                        return
+                                yield {"event": "done", "data": json.dumps({"sessionKey": status["session_id"]})}
+                            else:
+                                note = {"unknown": "执行结果未知，请核验已有结果；不会自动重试",
+                                        "cancelled": "任务已取消", "failed": "任务执行失败",
+                                        "interrupted": "任务已中断"}[status["state"]]
+                                yield {"event": "error", "data": json.dumps(note, ensure_ascii=False)}
+                            return
                 # Keep proxy connections active; reconnecting remains safe if it still drops.
                 if time.monotonic() - idle_since >= 15:
                     yield {"event": "ping", "data": "{}"}
@@ -3627,6 +5146,127 @@ async def api_chat_job_stream(turn_id: str, after: int = 0):
     })
 
 
+@app.get("/api/chat/jobs/{turn_id}")
+async def api_chat_job_status(turn_id: str):
+    """Return the persisted state, without guessing whether a worker is alive."""
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,160}", turn_id):
+        raise HTTPException(422, "任务标识格式无效")
+    path = SESSIONS_DIR / "runs.sqlite3"
+    try:
+        record = await asyncio.to_thread(lambda: RunStore(path).get(turn_id)) if path.exists() else None
+    except (OSError, sqlite3.Error, UnsupportedSchema):
+        raise HTTPException(503, "任务状态暂不可读取，请保留数据并检查存储") from None
+    if record is not None:
+        return {**asdict(record), "tracking": "persisted", "live_status": "not_checked", "can_resume": False}
+    if _job_event_file(turn_id).is_file():
+        return {"turn_id": turn_id, "tracking": "legacy", "state": "unknown",
+                "live_status": "not_checked", "can_resume": False}
+    raise HTTPException(404, "对话任务记录不存在或已失效")
+
+
+class ReconcileChatRunRequest(BaseModel):
+    expected_version: StrictInt = Field(gt=0)
+
+
+@app.post("/api/chat/jobs/{turn_id}/cancel-queued")
+async def api_chat_job_cancel_queued(turn_id: str, req: ReconcileChatRunRequest):
+    """Withdraw a queued admission, including one left behind by a restart.
+
+    The CAS races the executor's queued->running CAS. Only one may win; a
+    waiting executor cannot dispatch after its admission has been cancelled.
+    This is an explicit cancellation, never an inference about worker death.
+    """
+    status = await api_chat_job_status(turn_id)
+    if (status["tracking"] != "persisted"
+            or status["state"] != "queued" or status["version"] != req.expected_version):
+        raise HTTPException(409, "任务已变化或不支持取消排队，请重新读取状态")
+    try:
+        record = await durable_call(lambda: RunStore(SESSIONS_DIR / "runs.sqlite3").transition(
+            turn_id, expected_version=req.expected_version, state="cancelled"))
+    except RunConflict:
+        raise HTTPException(409, "任务已开始或状态已变化，未取消执行") from None
+    except (OSError, sqlite3.Error, UnsupportedSchema):
+        raise HTTPException(503, "取消排队未完成，请重新读取状态") from None
+    return {**asdict(record), "tracking": "persisted", "live_status": "not_checked",
+            "can_resume": False}
+
+
+@app.post("/api/chat/jobs/{turn_id}/reconcile")
+async def api_chat_job_reconcile(turn_id: str, req: ReconcileChatRunRequest):
+    """Reconcile local ownership only; never infer remote termination or replay."""
+    status = await api_chat_job_status(turn_id)
+    if status["tracking"] != "persisted":
+        raise HTTPException(409, "旧任务没有可核验的执行记录")
+    if status["version"] != req.expected_version:
+        raise HTTPException(409, "任务状态已变化，请重新读取")
+    if status["state"] == "queued":
+        # A queued task may still be waiting for a lock.
+        raise HTTPException(409, "排队状态不能推断失效；可显式取消排队")
+    if status["state"] != "running":
+        return {**status, "reconciliation": "unchanged"}
+
+    lock = _session_lock(status["session_id"])
+    if lock.locked():
+        raise HTTPException(409, "会话仍被占用，请稍后核验")
+    await lock.acquire()
+    xlock = _CrossProcLock(status["session_id"])
+    try:
+        if not xlock.acquire(0):
+            # Failure to obtain the lock is not evidence of a live owner or of
+            # its death (it may also be a filesystem permission failure).
+            raise HTTPException(409, "无法取得会话执行锁，未修改任务状态")
+
+        def reconcile():
+            store = RunStore(SESSIONS_DIR / "runs.sqlite3")
+            record = store.get(turn_id)
+            if (record is None or record.version != req.expected_version
+                    or record.session_id != status["session_id"]
+                    or record.backend != status["backend"] or record.state != "running"):
+                raise RunConflict("Run changed before reconciliation")
+            # All tracked chat runners hold both locks from before running is committed to
+            # after the terminal commit. A free lock rules out a cooperating
+            # local runner, but cannot establish the remote request's outcome.
+            return store.transition(turn_id, expected_version=record.version,
+                                    state="unknown", owner_id=record.owner_id,
+                                    result_refs=record.result_refs)
+
+        record = await durable_call(reconcile)
+        return {**asdict(record), "tracking": "persisted", "can_resume": False,
+                "live_status": "session_lock_acquired", "reconciliation": "marked_unknown"}
+    except RunConflict:
+        raise HTTPException(409, "任务状态已变化，请重新读取") from None
+    except (OSError, sqlite3.Error, UnsupportedSchema):
+        raise HTTPException(503, "任务核验未完成，请保留数据并检查存储") from None
+    finally:
+        xlock.release()
+        lock.release()
+
+
+async def _reserve_chat_run(req: ChatRequest, runtime: str):
+    # Reserve before truncating the event log or starting the model. A
+    # repeated turn ID is a conflict, not permission to execute it again.
+    turn_id = req.turnId or uuid.uuid4().hex
+    # New IDs must also be unambiguous on case-insensitive Windows paths.
+    if (not re.fullmatch(r"[a-z0-9_-]{1,160}", turn_id)
+            or re.fullmatch(r"con|prn|aux|nul|com[1-9]|lpt[1-9]", turn_id)):
+        raise HTTPException(422, "任务标识格式无效")
+    if _job_event_file(turn_id).exists():
+        raise HTTPException(409, "此任务已有事件记录，请恢复事件流或使用新的任务标识")
+    session_id = req.sessionId or f"web-{uuid.uuid4().hex}"
+    run = DirectChatRun(SESSIONS_DIR / "runs.sqlite3", "direct_api" if runtime == "api" else runtime)
+    try:
+        await run.create(turn_id, session_id)
+    except RunConflict:
+        raise HTTPException(409, "此任务已经提交，请查询状态或恢复事件流") from None
+    except ValueError:
+        raise HTTPException(422, "任务或会话标识格式无效") from None
+    except (OSError, sqlite3.Error, UnsupportedSchema):
+        raise HTTPException(503, "任务状态无法保存，本次请求尚未启动") from None
+    req = req.model_copy(update={"turnId": turn_id, "sessionId": session_id})
+
+    return req, run
+
+
 @app.post("/api/chat/stream")
 async def api_chat_stream(req: ChatRequest):
     """SSE 真流式对话。
@@ -3637,18 +5277,54 @@ async def api_chat_stream(req: ChatRequest):
     记下该文件尾偏移、实时 tail 之后追加的行，用 runId 闩锁隔离本轮，把 assistant_text_stream 的
     token delta 转成 SSE `token`、thinking delta 转成 `thinking`。stdout 仅留作错误/兜底。
     """
+    turn_id = req.turnId or uuid.uuid4().hex
+    sk = req.sessionId or f"web-{int(time.time() * 1000)}"
+    req = req.model_copy(update={"turnId": turn_id, "sessionId": sk})
+    timing_started = time.monotonic()
+    timing_path = _job_timing_file(turn_id)
+    timing_records: list[dict] = []
+    timing_seen: set[str] = set()
+    timing_ready = False
+    session_hash = hashlib.sha256(sk.encode("utf-8")).hexdigest()[:16]
+
+    def timing(event: str, byte_count: int | None = None):
+        """Record one bounded phase event, never the payload that produced it."""
+        nonlocal timing_ready
+        if event in timing_seen:
+            return
+        timing_seen.add(event)
+        record = {"event": event,
+                  "elapsed_ms": max(0, int((time.monotonic() - timing_started) * 1000)),
+                  "session_hash": session_hash}
+        if byte_count is not None:
+            record["bytes"] = byte_count
+        timing_records.append(record)
+        if timing_ready:
+            _append_job_timing(timing_path, [record])
+
+    timing("request_received")
     # 每轮末尾追加「先查技能库」提醒，抗长对话指令衰减（对用户不可见）
-    runtime = _chat_backend(req.sessionId)
+    runtime = _chat_backend(req.sessionId, handoff=req.message)
     config = _harness_settings()
     direct = runtime == "api"
     alternate = runtime not in ("api", "openclaw")
+    handoff = _take_handoff(req.sessionId)
     if direct:
         content, system = _direct_chat_content(req)
+        if handoff:
+            content = handoff + "\n\n" + content
         message = ""
     else:
-        if req.sessionId and history_path(SESSIONS_DIR, req.sessionId).is_file():
-            raise HTTPException(409, "此会话属于 API 直连，请新建会话使用 OpenClaw")
+        if req.sessionId and _api_history_owner(req.sessionId):
+            # 老版本 API 直连会话没有绑定记录：换了引擎同样把对话带过去，不再拿旧历史挡人。
+            _handoff_session(req.sessionId, runtime, req.message)
+            handoff = _take_handoff(req.sessionId)
         message = _chat_message(req)
+        if handoff:
+            message = handoff + "\n\n" + message
+
+    timing("route_skill_complete")
+    req, run = await _reserve_chat_run(req, runtime)
 
     # supervisor（跑 openclaw run）与 forward（转发 SSE 给浏览器）之间的事件通道。
     # 关键：run 跑在独立后台任务里，客户端断开只结束 forward，不取消 supervisor →
@@ -3656,18 +5332,19 @@ async def api_chat_stream(req: ChatRequest):
     loop = asyncio.get_event_loop()
     client_q: asyncio.Queue = asyncio.Queue()
     CLIENT_DONE = object()
+    # 这一轮的进度台账：supervisor 每收到一条有内容的进度就更新，forward 发心跳时照着念。
+    # 只有心跳会用到它（心跳是「还在跑，别以为卡死」的唯一提示，光说「仍在处理中」
+    # 等于没说——用户真正想知道的是「跑了多久、最后在干什么」）。
+    turn_state = {"started": time.monotonic(), "last": time.monotonic(), "what": "刚起步",
+                  "steps_key": ""}
 
     async def supervisor():
-        sk = req.sessionId or f"web-{int(time.time() * 1000)}"
+        nonlocal timing_ready
         pk = f"web:{sk}"                 # 落盘 key（与 /api/chat/last 一致）
-        turn_id = req.turnId or uuid.uuid4().hex
         event_seq = 0
         full_text: list[str] = []        # 累积完整回答，供断线取回
+        stream_error = False
         timed_out = False                # 只有真·超时才 terminate 进程；断线绝不杀
-
-        # Claim this turn before waiting for locks, so recovery cannot return the previous turn.
-        if not direct and not alternate:
-            _save_turn(pk, "running", "", {"turn_id": turn_id})
 
         event_path = _job_event_file(turn_id)
         try:
@@ -3675,10 +5352,32 @@ async def api_chat_stream(req: ChatRequest):
             event_path.write_text("", encoding="utf-8")
         except OSError:
             pass
+        try:
+            timing_path.parent.mkdir(parents=True, exist_ok=True)
+            timing_path.write_text("", encoding="utf-8")
+        except OSError:
+            pass
+        timing_ready = True
+        _append_job_timing(timing_path, timing_records)
 
         def to_client(kind, text=None, **extra):
-            nonlocal event_seq
+            nonlocal event_seq, stream_error
+            if kind == "error":
+                stream_error = True
             event_seq += 1
+            if kind == "token" and isinstance(text, str):
+                timing("first_body_delta", len(text.encode("utf-8")))
+            elif kind == "error":
+                timing("error")
+            elif kind == "done":
+                timing("done")
+            if kind in ("token", "thinking", "activity", "progress", "steps"):
+                fresh = kind != "steps" or text != turn_state["steps_key"]
+                if kind == "steps":
+                    turn_state["steps_key"] = text
+                if fresh:
+                    turn_state["last"] = time.monotonic()
+                    turn_state["what"] = _progress_words(kind, text, turn_state["what"])
             data = ({"sessionKey": extra.get("sessionKey")} if kind == "done" else text)
             event = {"id": event_seq, "event": kind, "data": data}
             try:
@@ -3689,13 +5388,20 @@ async def api_chat_stream(req: ChatRequest):
                 pass
             client_q.put_nowait({"t": kind, "text": text, "id": event_seq, **extra})
 
-        # 秒级反馈：发出即亮「已收到」，不等 agent 冷启动（首个 SSE 事件，随流回放必达）
-        to_client("activity", "⏳ 已收到…" if direct else "⏳ 已收到，正在唤醒 agent…")
+        # 首个 SSE 事件先入队，再做可能等待 3 秒的只读热状态探测。
+        # 后续只补更具体的状态，避免重复发送同一条「已收到」刷屏。
+        to_client("activity", "⏳ 已收到，正在处理…")
+        if alternate:
+            warm = await _agent_warm_state(sk, runtime)
+            to_client("activity", "🧠 agent 已热，正在等模型回话…" if warm
+                      else "⏳ 正在唤醒 agent…")
+        elif not direct:
+            to_client("activity", "⏳ 正在唤醒 agent…")
 
         if direct:
             try:
                 await _run_direct_chat(
-                    req.model_copy(update={"turnId": turn_id}), sk, content, system, to_client)
+                    req.model_copy(update={"turnId": turn_id}), sk, content, system, to_client, run=run)
             finally:
                 to_client("done", sessionKey=sk)
                 client_q.put_nowait(CLIENT_DONE)
@@ -3704,7 +5410,7 @@ async def api_chat_stream(req: ChatRequest):
         if alternate:
             try:
                 await _run_harness_chat(req.model_copy(update={"turnId": turn_id}),
-                                        sk, message, runtime, config, to_client)
+                                        sk, message, runtime, config, to_client, timing=timing, run=run)
             finally:
                 to_client("done", sessionKey=sk)
                 client_q.put_nowait(CLIENT_DONE)
@@ -3775,14 +5481,18 @@ async def api_chat_stream(req: ChatRequest):
                             if rc:
                                 run_info["sse_thinking"] = True
                                 run_info["thinking_chars"] += len(rc)
-                                _emit("thinking", rc)
+                                q.put_nowait({"t": "thinking", "text": rc})
                             c = delta.get("content")
                             if c:
                                 got_text = True
-                                _emit("token", c)
+                                # Already on the event loop: enqueue directly.
+                                # _emit schedules a callback which can run after
+                                # this coroutine's completion sentinel.
+                                q.put_nowait({"t": "token", "text": c})
                             if delta.get("tool_calls") and not tool_noted:
                                 tool_noted = True
                                 to_client("activity", "🔧 正在执行操作…")
+                run_info["http_completed"] = saw_done
                 # 流正常结束却既没正文也没 [DONE]：多半是端点没真开或中途断了。
                 # 不报错的话这一轮会静默落一条空回答，还会被 /api/chat/last 原样取回。
                 if not got_text and not saw_done:
@@ -3799,19 +5509,9 @@ async def api_chat_stream(req: ChatRequest):
                 q.put_nowait(SENTINEL)
                 hproc.finish()
 
-        _heal_openclaw_session(sk)       # 清洗历史里无签名 thinking 块，防回放失效
-        # 【本机结论 2026-10-13，已实测核实】原始流只有常驻 gateway 会写，`openclaw agent`
-        # 这个瘦客户端不写（openclaw 源码 run-*.mjs:1724 `if (opts.rawStream)` 只在
-        # `gateway run` 命令路径里执行；手动给 agent 设 OPENCLAW_RAW_STREAM* 环境变量无效，
-        # 实测文件仍 0 字节）。因此**两条传输路径都读同一个共享文件** SHARED_RAW_STREAM，
-        # 该文件的写入端由 scripts/gateway.ps1 启动 gateway 时用 --raw-stream 打开。
-        # 本轮开始记下文件当前尾偏移：只读此偏移之后追加的行，再用首个新事件的 runId 闩锁
-        # 本轮，隔离其它并发会话的事件（gateway 把所有 run 复用流进同一个文件）。
-        try:
-            raw_start_offset = SHARED_RAW_STREAM.stat().st_size
-        except OSError:
-            raw_start_offset = 0
-
+        # 注：_heal_openclaw_session(sk) 与 raw_start_offset 的取值已由上游挪进
+        # 「拿到两层锁之后」的块里（见下方 4219 行附近），此处不再重复执行 —— 提前
+        # heal 会与仍在追加 transcript 的上一轮进程并发，丢掉读到 replace 之间的行。
         cmd = openclaw_base_cmd() + [
             "--profile", OPENCLAW_PROFILE, "agent", "--agent", "main",
             "--session-key", f"agent:main:{sk}", "--session-id", _openclaw_session_id(sk),
@@ -3838,41 +5538,85 @@ async def api_chat_stream(req: ChatRequest):
         xlock = _CrossProcLock(sk)
         if lock.locked():
             to_client("activity", "⏳ 这个会话上一条还在跑，排队等它结束再开始…")
-        await lock.acquire()
-        # flock 可能阻塞（等另一进程/标签跑完），放线程池避免卡住事件循环
-        got = await loop.run_in_executor(None, xlock.acquire, min(TIMEOUT_CHAT, 300))
-        if not got:
-            lock.release()
-            _save_turn(pk, "done", "这个会话正在另一个窗口运行，请稍候再试。", {
-                "turn_id": turn_id, "clean_end": False, "stop_reason": "session_lock_timeout",
-            })
-            to_client("activity", "⏳ 这个会话正在另一个窗口运行，请稍候再试")
-            to_client("done", sessionKey=sk)
-            client_q.put_nowait(CLIENT_DONE)
-            return
+        locked = claimed = started = False
+        startup_reason = "spawn_failed"
+        startup_error = None
+        try:
+            await lock.acquire()
+            locked = True
+            # Match direct-API locking: nonblocking attempts with cancellable
+            # sleeps. An executor worker could acquire a lock after cancellation
+            # and outlive its owner, leaving the session permanently locked.
+            lock_deadline = time.monotonic() + min(TIMEOUT_CHAT, 300)
+            while True:
+                if xlock.acquire(0):
+                    break
+                xlock.release()
+                if time.monotonic() >= lock_deadline:
+                    startup_error = "这个会话正在另一个窗口运行，请稍候再试。"
+                    return
+                await asyncio.sleep(0.2)
 
-        # _resolve_transport 里既有 stat 又有阻塞 urllib 探针（最多 3s），必须丢线程：
-        # 直接在协程里调会把整个事件循环——连同其它会话正在推的 SSE——一起卡住。
-        is_http = (await asyncio.to_thread(_resolve_transport, sk)) == "http"
-        if is_http:
-            # HTTP 直连常驻网关：无进程冷启动（agent 在 gateway 进程里跑）
-            proc = _GatewayHttpProc()
-        else:
+            if _chat_backend(sk) != "openclaw":
+                raise HarnessError("底座已切换，请使用新对话重试")
+            await run.transition("running")
+
+            # Only the owner of both locks may replace the session snapshot.
+            _save_turn(pk, "running", "", {"turn_id": turn_id})
+            claimed = True
+
+            # 拿到两层锁之后再清洗历史：sanitize 是读-改-写，若与上一轮仍往同一
+            # transcript 追加的 openclaw 并发，会丢掉 heal 读到 replace 之间追加的行。
+            _heal_openclaw_session(sk)       # 清洗历史里无签名 thinking 块，防回放失效
+
+            # 原始事件流由常驻 gateway 写到共享文件（见 SHARED_RAW_STREAM / scripts/gateway.sh），
+            # 不是 agent 客户端写的。本轮开始时记下文件当前尾偏移：只读此偏移之后追加的行，
+            # 再用首个新事件的 runId 闩锁本轮，隔离其它并发会话的事件。
             try:
+                raw_start_offset = SHARED_RAW_STREAM.stat().st_size
+            except OSError:
+                raw_start_offset = 0
+
+            # Transport selection includes a blocking network probe; keep it
+            # off the event loop. It cannot start an agent or acquire locks.
+            is_http = (await asyncio.to_thread(_resolve_transport, sk)) == "http"
+            if is_http:
+                # HTTP 直连常驻网关：无进程冷启动（agent 在 gateway 进程里跑）
+                proc = _GatewayHttpProc()
+            else:
                 proc = subprocess.Popen(
                     cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                     cwd=str(PROJECT_ROOT), text=True, bufsize=1, env=env,
                 )
-            except BaseException:
-                lock.release()
-                xlock.release()
-                _save_turn(pk, "done", "❌ 启动失败，请重试", {
-                    "turn_id": turn_id, "clean_end": False, "stop_reason": "spawn_failed",
-                })
-                to_client("error", "❌ 启动失败，请重试")
-                to_client("done", sessionKey=sk)
-                client_q.put_nowait(CLIENT_DONE)
-                return
+            started = True
+        except asyncio.CancelledError:
+            startup_reason = "cancelled"
+            raise
+        except Exception:
+            startup_error = "❌ 启动失败，请重试"
+            return
+        finally:
+            if not started:
+                try:
+                    try:
+                        await run.transition("cancelled" if startup_reason == "cancelled" else "failed")
+                    except (OSError, sqlite3.Error, UnsupportedSchema, RunConflict):
+                        to_client("error", "任务终态未能保存，请保留数据并核验任务状态")
+                finally:
+                    try:
+                        if claimed:
+                            _save_turn(pk, "done", startup_error or "", {
+                                "turn_id": turn_id, "clean_end": False,
+                                "stop_reason": startup_reason,
+                            })
+                    finally:
+                        xlock.release()
+                        if locked:
+                            lock.release()
+                        if startup_error:
+                            to_client("error", startup_error)
+                        to_client("done", sessionKey=sk)
+                        client_q.put_nowait(CLIENT_DONE)
         _RUNNING_CHAT[sk] = proc         # 注册运行中进程（HTTP 模式为伪进程），供 /api/chat/stop
         # 经 gateway 后客户端 stdout 没有 model-fetch 标记（那是独立跑 agent 才有），先立刻
         # 给一个「正在思考」活动指示，随后 token 从共享 raw stream 流进来接管显示。
@@ -3979,67 +5723,17 @@ async def api_chat_stream(req: ChatRequest):
         # 背景：OpenClaw 的 ask_user 注册到 gateway 进程内，Easel 前端不消费 question RPC → 选项不可见。
         # 这里在 agent 运行期间每 2s 轮询一次，把新出现的 pending question 以 SSE `question` 事件推送，
         # 前端渲染选项卡片；用户点击后经 /api/chat/question/answer 调 question.resolve 完成回答。
+        question_stop = threading.Event()
+        question_poll_fut = None
+        question_events_open = True
+
+        def emit_question(kind: str, payload: str):
+            if question_events_open:
+                _emit(kind, _scrub_secrets(payload))
+
         if GatewayClient is not None and not _QBRIDGE_DISABLED:
-            def _question_poll():
-                global _QBRIDGE_DISABLED
-                if _QBRIDGE_DISABLED:
-                    return
-                # 版本能力门：旧版本 OpenClaw（<2026.9.x）没有 question.* RPC，连都不连——
-                # 否则每轮 connect 都在网关上触发新的 scope-upgrade 配对申请。只提示一次，走文字问答。
-                if question_bridge_supported is not None and not question_bridge_supported():
-                    _QBRIDGE_DISABLED = True
-                    _qbridge_warn_once(
-                        "unsupported",
-                        "[question-bridge] 当前 OpenClaw 版本无 question RPC（需 2026.9.x+），"
-                        "已跳过 ask_user 选项卡片桥接，改用文字问答。")
-                    return
-                client = None
-                pushed: set[str] = set()
-                try:
-                    client = GatewayClient()
-                    client.connect()
-                except Exception as e:
-                    # connect 失败（如 NOT_PAIRED/scope-upgrade，或网关不可达）：熔断整个桥接，
-                    # 不再每轮重试——否则每轮都会在网关上堆一个新的配对/权限申请。每进程只告警一次。
-                    _QBRIDGE_DISABLED = True
-                    _qbridge_warn_once(
-                        "connect",
-                        f"[question-bridge] connect gateway failed，已停用桥接（本进程），"
-                        f"ask_user 改用文字问答: {e}")
-                    return
-                try:
-                    while proc.poll() is None:
-                        try:
-                            items = client.list_questions(
-                                session_key=f"agent:main:{sk}", status="pending")
-                        except GatewayUnsupportedError as e:
-                            # 连上了但没有 question RPC（版本判断漏网时的兜底）：熔断，安静退出。
-                            _QBRIDGE_DISABLED = True
-                            _qbridge_warn_once(
-                                "unsupported",
-                                f"[question-bridge] 当前 OpenClaw 版本无 question RPC，"
-                                f"已停用 ask_user 选项卡片桥接（需 2026.9.x+）: {e}")
-                            return
-                        except Exception:
-                            time.sleep(2)
-                            continue
-                        for it in items:
-                            qid = it.get("id")
-                            if qid and qid not in pushed:
-                                pushed.add(qid)
-                                _emit("question", json.dumps({
-                                    "id": qid,
-                                    "questions": it.get("questions", []),
-                                    "expiresAtMs": it.get("expiresAtMs"),
-                                }, ensure_ascii=False))
-                        time.sleep(2)
-                finally:
-                    try:
-                        if client is not None:
-                            client.close()
-                    except Exception:
-                        pass
-            loop.run_in_executor(None, _question_poll)
+            question_poll_fut = loop.run_in_executor(
+                None, _poll_gateway_questions, sk, proc, emit_question, question_stop)
 
         def _on_latch(rid: str | None) -> None:
             """本轮 run 闩锁成功时先把 run_id 交给步骤轮询器，免得第一次轮询空转。"""
@@ -4176,7 +5870,10 @@ async def api_chat_stream(req: ChatRequest):
             except Exception:
                 pass
             finally:
-                loop.call_soon_threadsafe(q.put_nowait, SENTINEL)
+                # HTTP completion belongs to _run_gateway_turn. The optional
+                # raw reader must not end that stream or overtake its tokens.
+                if not is_http:
+                    loop.call_soon_threadsafe(q.put_nowait, SENTINEL)
 
         stdout_fut = None
         if is_http:
@@ -4227,8 +5924,14 @@ async def api_chat_stream(req: ChatRequest):
                     # 【本机补丁 2026-10-22】流式期间的实时增量（_handle 对 commentary_update
                     # 做前缀差分产出）：只喂前端「思考进度」行，不参与 full_text/收尾判定。
                     to_client("progress", item["text"])
-                elif item["t"] == "question":
-                    to_client("question", item["text"])
+                elif item["t"] in ("question", "question_closed"):
+                    to_client(item["t"], item["text"])
+            question_stop.set()
+            if question_poll_fut is not None:
+                try:
+                    await asyncio.wait_for(asyncio.shield(question_poll_fut), timeout=2)
+                except Exception:
+                    pass
             rc = proc.poll()
             # 等 stdout 读完（stopReason 行在进程收尾时才打印，避免 _tail 先发 SENTINEL 时漏读）
             if stdout_fut is not None:
@@ -4274,71 +5977,98 @@ async def api_chat_stream(req: ChatRequest):
                     full_text.append(note)
                     to_client("token", note)
         finally:
-            # 只有真的在 HTTP 上跑出了内容，才把这个会话钉到 http 上。钉早了（比如选路时就钉）
-            # 会把一个其实没跑成的会话锁死在 http，之后每轮都往一条不通的路上撞；而钉住之后
-            # 就绝不能再换回 cli —— 网关那份 transcript 我们按名字找不回来，换边即丢历史。
-            if is_http and emitted:
-                _pin_transport(sk, "http")
-            user_stopped = sk in _STOPPED_CHAT
-            _STOPPED_CHAT.discard(sk)
-            # Reaching finally while the child is alive means timeout, explicit
-            # stop, cancellation, or an internal stream failure. Never release
-            # the session locks while such a process can still write history.
-            if proc.poll() is None:
-                try:
-                    proc.terminate()
-                except OSError:
-                    pass
-                try:
-                    await asyncio.to_thread(proc.wait, timeout=5)
-                except subprocess.TimeoutExpired:
-                    try:
-                        proc.kill()
-                        await asyncio.to_thread(proc.wait, timeout=2)
-                    except (OSError, subprocess.TimeoutExpired):
-                        pass
-            # 诊断日志：每次对话流收尾都记一行，供事后定位「莫名停下」到底是哪种情况。
             try:
-                DEBUG_DIR.mkdir(parents=True, exist_ok=True)
-                tail = clean_agent_output("".join(stdout_lines))[-800:]
-                with (DEBUG_DIR / "chat-stream.jsonl").open("a", encoding="utf-8") as lf:
-                    lf.write(json.dumps({
-                        "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                        "session": sk,
-                        "rc": proc.poll(),
-                        "stop_reason": run_info["stop_reason"],
-                        "last_ev": run_info["last_ev"],
-                        "clean_end": run_info["last_ev"] == "assistant_message_end",
-                        "saw_message_end": run_info["saw_message_end"],
-                        "fetch_count": run_info["fetch_count"],
-                        "token_chars": run_info["token_chars"],
-                        "thinking_chars": run_info["thinking_chars"],
-                        "delegated": run_info["delegated"],
-                        "ignored_foreign_events": run_info["ignored_foreign_events"],
-                        "steps": _steps_diag,
-                        "text_tail": run_info.get("text_tail", ""),
-                        "stdout_tail": tail,
-                    }, ensure_ascii=False) + "\n")
-            except Exception:
-                pass
-            # 落盘完整结果：后端跑完整轮不依赖客户端连接，断线后前端用 /api/chat/last 取回
-            _save_turn(pk, "done", "".join(full_text), {
-                "turn_id": turn_id,
-                "clean_end": run_info.get("last_ev") == "assistant_message_end",
-                "stop_reason": "user_stopped" if user_stopped else run_info.get("stop_reason"),
-            })
-            xlock.release()
-            lock.release()
-            _RUNNING_CHAT.pop(sk, None)
-            to_client("done", sessionKey=sk)
-            client_q.put_nowait(CLIENT_DONE)
+                # 只有真的在 HTTP 上跑出了内容，才把这个会话钉到 http 上。钉早了（比如选路时就钉）
+                # 会把一个其实没跑成的会话锁死在 http，之后每轮都往一条不通的路上撞；而钉住之后
+                # 就绝不能再换回 cli —— 网关那份 transcript 我们按名字找不回来，换边即丢历史。
+                if is_http and emitted:
+                    _pin_transport(sk, "http")
+                user_stopped = sk in _STOPPED_CHAT
+                _STOPPED_CHAT.discard(sk)
+                # Reaching finally while the child is alive means timeout, explicit
+                # stop, cancellation, or an internal stream failure. Never release
+                # the session locks while such a process can still write history.
+                if proc.poll() is None:
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
+                    try:
+                        await asyncio.to_thread(proc.wait, timeout=5)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            proc.kill()
+                            await asyncio.to_thread(proc.wait, timeout=2)
+                        except (OSError, subprocess.TimeoutExpired):
+                            pass
+                question_stop.set()
+                question_events_open = False
+                while not q.empty():
+                    queued = q.get_nowait()
+                    if queued is not SENTINEL and queued["t"] in ("question", "question_closed"):
+                        to_client(queued["t"], queued["text"])
+                # 诊断日志：每次对话流收尾都记一行，供事后定位「莫名停下」到底是哪种情况。
+                try:
+                    DEBUG_DIR.mkdir(parents=True, exist_ok=True)
+                    tail = clean_agent_output("".join(stdout_lines))[-800:]
+                    with (DEBUG_DIR / "chat-stream.jsonl").open("a", encoding="utf-8") as lf:
+                        lf.write(json.dumps({
+                            "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                            "session": sk,
+                            "rc": proc.poll(),
+                            "stop_reason": run_info["stop_reason"],
+                            "last_ev": run_info["last_ev"],
+                            "clean_end": run_info["last_ev"] == "assistant_message_end",
+                            "saw_message_end": run_info["saw_message_end"],
+                            "fetch_count": run_info["fetch_count"],
+                            "token_chars": run_info["token_chars"],
+                            "thinking_chars": run_info["thinking_chars"],
+                            "delegated": run_info["delegated"],
+                            "ignored_foreign_events": run_info["ignored_foreign_events"],
+                            "steps": _steps_diag,
+                            "text_tail": run_info.get("text_tail", ""),
+                            "stdout_tail": tail,
+                        }, ensure_ascii=False) + "\n")
+                except Exception:
+                    pass
+                completed = (proc.poll() == 0 and not user_stopped and not timed_out
+                             and not stream_error and bool(run_info.get("http_completed") if is_http
+                                                           else run_info.get("last_ev") == "assistant_message_end"))
+                if not completed and not stream_error:
+                    to_client("error", "未收到已确认的执行完成结果；已保留部分输出，请核验任务状态，勿重复提交")
+                try:
+                    await run.transition("succeeded" if completed else "unknown")
+                except (OSError, sqlite3.Error, UnsupportedSchema, RunConflict):
+                    to_client("error", "任务终态未能保存，请保留数据并核验任务状态")
+                finally:
+                    # 落盘完整结果：后端跑完整轮不依赖客户端连接，断线后前端用 /api/chat/last 取回
+                    _save_turn(pk, "done", "".join(full_text), {
+                        "turn_id": turn_id,
+                        "clean_end": run_info.get("last_ev") == "assistant_message_end",
+                        "stop_reason": "user_stopped" if user_stopped else run_info.get("stop_reason"),
+                    })
+            finally:
+                xlock.release()
+                lock.release()
+                _RUNNING_CHAT.pop(sk, None)
+                to_client("done", sessionKey=sk)
+                client_q.put_nowait(CLIENT_DONE)
+
+
 
     # 把 run 跑在独立后台任务里（持强引用防 GC）——客户端断开不取消它。
+    _LIVE_TURNS.add(turn_id)
     task = asyncio.create_task(supervisor())
     _BG_TASKS.add(task)
 
     def _bg_done(t):
         _BG_TASKS.discard(t)
+        _LIVE_TURNS.discard(turn_id)
+        _schedule_job_timing_cleanup(timing_path)
+        _sweep_job_timing_files()
+        if t.cancelled():
+            client_q.put_nowait(CLIENT_DONE)
+            return
         try:
             exc = t.exception()   # 取出异常避免「never retrieved」告警
         except Exception:
@@ -4368,8 +6098,11 @@ async def api_chat_stream(req: ChatRequest):
                 # 发出后重置 idle_since → 心跳按 30s 一次的节奏，不再每 10s 重复刷屏。
                 if time.monotonic() - idle_since >= 30:
                     idle_since = time.monotonic()
+                    elapsed = int(time.monotonic() - turn_state["started"])
+                    quiet = int(time.monotonic() - turn_state["last"])
                     yield {"event": "heartbeat", "data": json.dumps(
-                        "仍在处理中，未卡住…（复杂或制作类任务会花点时间）", ensure_ascii=False)}
+                        f"已经跑了 {elapsed // 60} 分 {elapsed % 60} 秒 · 最近 {quiet} 秒没新输出"
+                        f" · 最后在做：{turn_state['what']}", ensure_ascii=False)}
                 continue
             if item is CLIENT_DONE:
                 break
@@ -4384,8 +6117,8 @@ async def api_chat_stream(req: ChatRequest):
             elif t == "progress":
                 # 流式期间的实时增量（见 _handle 的 commentary_update 前缀差分）：只喂「思考进度」行
                 yield {"id": str(item["id"]), "event": "progress", "data": json.dumps(item["text"], ensure_ascii=False)}
-            elif t == "question":
-                yield {"id": str(item["id"]), "event": "question", "data": item["text"]}
+            elif t in ("question", "question_closed"):
+                yield {"id": str(item["id"]), "event": t, "data": item["text"]}
             elif t == "steps":
                 # text 已是 json.dumps 过的字符串（见 _push_steps）；直接透传，
                 # 前端 JSON.parse 才能拿到 {runId, steps:[...]} 对象。
@@ -4411,12 +6144,13 @@ async def api_question_answer(req: QuestionAnswerRequest):
     if req.questionId.startswith("harness_"):
         record = _HARNESS_QUESTIONS.get(req.questionId)
         if record is None:
-            return {"ok": False, "error": "权限或问答请求已过期，请重试"}
+            return {"ok": False, "expired": True, "status": "expired",
+                    "error": "权限或问答请求已过期，请重试"}
         required = {question["questionId"] for question in record["questions"]}
         if set(req.answers or {}) != required:
             raise HTTPException(400, "回答与当前问题不匹配")
         if record["future"].done():
-            return {"ok": False, "error": "请求已回答"}
+            return {"ok": False, "expired": True, "status": "resolved", "error": "请求已回答"}
         record["future"].set_result(req.answers)
         return {"ok": True}
     if _direct_api_enabled():
@@ -4430,6 +6164,9 @@ async def api_question_answer(req: QuestionAnswerRequest):
         client.connect()
         result = client.resolve(req.questionId, req.answers or {}, req.resolvedBy)
         return {"ok": True, "result": result}
+    except GatewayQuestionClosedError as error:
+        return {"ok": False, "expired": True, "status": "expired", "reason": error.reason,
+                "error": "此问题已关闭或过期，答案未发送。请在输入框中继续对话。"}
     except Exception as e:
         return {"ok": False, "error": str(e)}
     finally:
@@ -4460,11 +6197,13 @@ async def api_question_status(req: QuestionStatusRequest):
         for qid in req.questionIds:
             try:
                 q = client.get_question(qid)
-                # QUESTION_NOT_FOUND 抛异常捕获后报 not_found；正常返回则按 status
-                out[qid] = {"status": q.get("status") if q else "not_found"}
-            except GatewayQuestionError as e:
-                # gateway 明确错：问题已清理/不存在 = 已答或已过期，一律 not_found
-                out[qid] = {"status": "not_found"}
+                out[qid] = _gateway_question_state(q)
+            except GatewayQuestionClosedError as error:
+                out[qid] = {"status": error.status}
+            except GatewayUnsupportedError:
+                return {"ok": False, "error": "gateway question status unsupported", "questions": {}}
+            except GatewayQuestionError:
+                out[qid] = {"status": "unknown"}
             except Exception:
                 out[qid] = {"status": "unknown"}   # 网络/连接异常：保持 unknown（前端保留显示，宁不缺题）
         return {"ok": True, "questions": out}
@@ -4509,38 +6248,64 @@ async def api_chat_stop(req: StopRequest):
 @app.post("/api/chat")
 async def api_chat(req: ChatRequest):
     """非流式对话（备选）。"""
-    runtime = _chat_backend(req.sessionId)
-    if runtime not in ("api", "openclaw"):
-        message = _chat_message(req)
-        sk = req.sessionId or uuid.uuid4().hex
+    runtime = _chat_backend(req.sessionId, handoff=req.message)
+    handoff = _take_handoff(req.sessionId)
+    if runtime != "openclaw":
+        if runtime == "api":
+            content, system = _direct_chat_content(req)
+            if handoff:
+                content = handoff + "\n\n" + content
+        else:
+            message = _chat_message(req)
+            if handoff:
+                message = handoff + "\n\n" + message
+        req, run = await _reserve_chat_run(req, runtime)
+        sk = req.sessionId
         errors = []
+        sequence = 0
+        event_path = _job_event_file(req.turnId)
+
         def emit(kind, text):
+            nonlocal sequence
+            sequence += 1
             if kind == "error":
                 errors.append(text)
-        result = await _run_harness_chat(req, sk, message, runtime, _harness_settings(), emit,
-                                         interactive=False)
+            try:
+                event_path.parent.mkdir(parents=True, exist_ok=True)
+                with event_path.open("a", encoding="utf-8") as stream:
+                    stream.write(json.dumps({"id": sequence, "event": kind, "data": text},
+                                            ensure_ascii=False) + "\n")
+                    stream.flush()
+            except OSError:
+                if not errors:
+                    errors.append("任务事件未能保存，请保留当前结果并检查存储")
+
+        if runtime == "api":
+            result = await _run_direct_chat(req, sk, content, system, emit, run=run)
+        else:
+            result = await _run_harness_chat(req, sk, message, runtime, _harness_settings(), emit,
+                                             interactive=False, run=run)
+        if errors or run.record is None or run.record.state != "succeeded":
+            raise HTTPException(502, errors[0] if errors else "任务结果尚未确认，请核验状态，勿重复提交")
+        emit("done", {"sessionKey": sk})
         if errors:
             raise HTTPException(502, errors[0])
-        return {"response": result, "sessionKey": sk}
-    if runtime == "api":
-        content, system = _direct_chat_content(req)
-        errors = []
-        def emit(kind, text):
-            if kind == "error":
-                errors.append(text)
-        sk = req.sessionId or uuid.uuid4().hex
-        result = await _run_direct_chat(req, sk, content, system, emit)
-        if errors:
-            raise HTTPException(502, errors[0])
-        return {"response": result, "sessionKey": sk}
-    if req.sessionId and history_path(SESSIONS_DIR, req.sessionId).is_file():
-        raise HTTPException(409, "此会话属于 API 直连，请新建会话使用 OpenClaw")
-    # 每轮末尾追加「先查技能库」提醒，抗长对话指令衰减（对用户不可见）
-    message = _chat_message(req)
-    loop = asyncio.get_event_loop()
-    # chat 可能中途触发制作层长任务 → 用 TIMEOUT_CHAT，与流式 /api/chat/stream 一致（勿用 300s）
-    result = await loop.run_in_executor(None, run_agent_sync, message, TIMEOUT_CHAT, req.sessionId, req.model)
-    return {"response": result}
+        return {"response": result, "sessionKey": sk, "turnId": req.turnId}
+    # Use the same Gateway executor, locks, event log and durable lifecycle as
+    # streaming callers. HTTP disconnection must not start a second execution.
+    req = req.model_copy(update={"turnId": req.turnId or uuid.uuid4().hex,
+                                 "sessionId": req.sessionId or f"web-{uuid.uuid4().hex}"})
+    response = await api_chat_stream(req)
+    tokens, errors = [], []
+    async for event in response.body_iterator:
+        if event["event"] == "token":
+            tokens.append(json.loads(event["data"]))
+        elif event["event"] == "error":
+            errors.append(json.loads(event["data"]))
+    status = await api_chat_job_status(req.turnId)
+    if errors or status["state"] != "succeeded":
+        raise HTTPException(502, errors[0] if errors else "任务结果尚未确认，请查询任务状态，勿重复提交")
+    return {"response": "".join(tokens), "sessionKey": req.sessionId, "turnId": req.turnId}
 
 
 class SkillRequest(BaseModel):
@@ -4565,11 +6330,11 @@ async def api_skill(req: SkillRequest):
 
 
 @app.get("/api/outputs")
-def api_outputs():
+def api_outputs(force: bool = False):
     # 产物树是全量递归扫描（文件量大时单次可达数十秒）。必须是同步 handler：
     # FastAPI 会自动放入线程池执行；若写成 async def 直调，扫描期间会阻塞事件循环，
     # 全站所有请求（含 /api/status）一起挂起等它。
-    return get_output_tree()
+    return _get_output_tree_cached(force=force)
 
 
 @app.get("/api/artifacts/archive")
@@ -4665,19 +6430,86 @@ async def api_output(path: str):
 
 
 @app.get("/api/media/{path:path}")
-async def api_media(path: str):
+async def api_media(path: str, request: Request):
     """原样输出媒体文件（图片/视频/音频/HTML/PDF），供 <img>/<video>/iframe/下载。"""
     full = _safe_output_path(path)
-    # HTML 预览会在本地被就地重新生成（如 gzh-design 重排/内联图片），必须禁缓存，
-    # 否则浏览器/代理按启发式缓存旧版 → 内容库 iframe 打开的是过期预览（复制粘贴带旧图 URL）。
-    headers = ({"Cache-Control": "no-cache, no-store, must-revalidate", "Pragma": "no-cache"}
-               if full.suffix.lower() in {".html", ".htm"} else {})
+    # 产物会在原路径上被重新生成（重跑某一页、重排 HTML），URL 却不变。
+    # 以前只给 HTML 禁缓存，图片留空 → 浏览器按「启发式新鲜期」直接吃本地旧图，
+    # 表现为「图已经重画了，对话里和内容库里还是老图」。这里统一要求每次回源校验：
+    # no-cache 不是不缓存，而是每次都带 If-None-Match 问一次——没变 304（几十字节），
+    # 变了才重新下载。比 no-store 省带宽，比默认行为正确。
+    headers = {"Cache-Control": "no-cache, must-revalidate", "Pragma": "no-cache"}
+    # 项目锁的 starlette(1.6) 里 FileResponse 不处理 If-None-Match，不自己判就每次都
+    # 全量重传（内容库一屏十几张三兆图）。这里用「mtime+size」当 ETag 手动回 304。
+    try:
+        stat = full.stat()
+    except OSError:
+        raise HTTPException(404, '文件不存在')
+    etag = f'"{stat.st_mtime_ns:x}-{stat.st_size:x}"'
+    headers["ETag"] = etag
+    if etag in (request.headers.get("if-none-match") or ""):
+        return Response(status_code=304, headers=headers)
     return FileResponse(full, headers=headers)
+
+
+def _thumb_cache_path(full: Path, w: int) -> Path:
+    """按「绝对路径+mtime+size+目标宽度」算哈希做缓存文件名；源文件一变，key 跟着变，旧缓存自然成孤儿，不用做失效逻辑。"""
+    st = full.stat()
+    key = f"{full}|{st.st_mtime_ns}|{st.st_size}|{w}"
+    return THUMBS_DIR / f"{hashlib.sha256(key.encode('utf-8')).hexdigest()}.jpg"
+
+
+def _build_thumb(full: Path, kind: str, w: int, dest: Path) -> bool:
+    """生成一张缩略图落盘到 dest（先写临时文件再原子改名，避免并发请求读到半截文件）。"""
+    tmp = dest.with_suffix(f".tmp{os.getpid()}")
+    try:
+        from PIL import Image
+        if kind == "image":
+            img = Image.open(full)
+            img = img.convert("RGB") if img.mode in ("RGBA", "P", "LA") else img.convert("RGB")
+        else:
+            import cv2
+            cap = cv2.VideoCapture(str(full))
+            try:
+                ok, frame = cap.read()
+            finally:
+                cap.release()
+            if not ok:
+                return False
+            img = Image.fromarray(frame[:, :, ::-1])  # BGR -> RGB
+        img.thumbnail((w, w * 3))  # 只限宽，高度不卡（海报图很长），防止极端比例畸变
+        THUMBS_DIR.mkdir(parents=True, exist_ok=True)
+        img.save(tmp, "JPEG", quality=78)
+        os.replace(tmp, dest)
+        return True
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False
+
+
+@app.get("/api/thumb/{path:path}")
+def api_thumb(path: str, w: int = 320):
+    """内容库卡片用的小图：图片/视频首帧按宽度缩放后转 JPEG，按源文件哈希缓存在 _thumbs/，
+    避免手机端网格把几十张原图（或整段视频）都拉下来才叫「加载完」。
+    同步 handler：缩放解码是 CPU 活，FastAPI 放线程池跑，不占事件循环。"""
+    full = _safe_output_path(path)
+    kind = _file_kind(full.name)
+    if kind not in ("image", "video"):
+        raise HTTPException(400, "该类型不支持缩略图")
+    w = max(80, min(w, 960))
+    cache = _thumb_cache_path(full, w)
+    if not cache.is_file() and not _build_thumb(full, kind, w, cache):
+        raise HTTPException(500, "生成缩略图失败")
+    return FileResponse(cache, media_type="image/jpeg",
+                         headers={"Cache-Control": "public, max-age=31536000, immutable"})
 
 
 # 系统数据目录/文件——不允许从内容库删除（删了会丢登录态/日历/发布记录）
 PROTECTED_OUTPUTS = {"_login", "_analytics", "_schedule.json", "_ideas.json",
-                     "_publish", "_publish.log", "_sessions", "_profile_build", "_debug", "_inbox"}
+                     "_publish", "_publish.log", "_sessions", "_profile_build", "_debug", "_inbox", "_thumbs"}
 UPLOAD_EXTS = IMAGE_EXTS | VIDEO_EXTS | {
     ".pdf", ".txt", ".md", ".markdown", ".csv", ".json", ".srt", ".vtt",
     ".docx", ".doc", ".xlsx", ".xls", ".pptx", ".ppt", ".mp3", ".wav", ".m4a"}
@@ -4741,6 +6573,7 @@ async def api_output_delete(path: str):
             full.unlink()
     except OSError as e:
         raise HTTPException(500, f'删除失败：{e}')
+    _invalidate_output_tree_cache()
     return {"ok": True, "deleted": path, "kind": "dir" if is_dir else "file"}
 
 
@@ -4816,6 +6649,7 @@ async def api_output_mkdir(req: OutputMkdirRequest):
         target.mkdir()
     except OSError as e:
         raise HTTPException(500, f'新建文件夹失败：{e}')
+    _invalidate_output_tree_cache()
     return {"ok": True, "path": _output_rel(target), "name": name}
 
 
@@ -4841,7 +6675,55 @@ async def api_output_move(req: OutputMoveRequest):
         shutil.move(str(source), str(target))
     except OSError as e:
         raise HTTPException(500, f'移动失败：{e}')
+    _invalidate_output_tree_cache()
     return {"ok": True, "path": _output_rel(target), "name": target.name}
+
+
+class OutputRevealRequest(BaseModel):
+    path: str             # outputs 相对路径（文件或文件夹）
+
+
+@app.post("/api/output/reveal")
+async def api_output_reveal(req: OutputRevealRequest):
+    """在「运行本服务的这台电脑」上打开文件所在文件夹，并尽量选中该文件。
+
+    语义是打开本机资源管理器，不是给浏览器下载。用手机经隧道访问时，远端机器
+    弹不出窗口 —— 此时仍返回绝对路径（opened=false + reason），由前端提示用户
+    文件到底在哪，不至于点了没反应。
+    """
+    target = _safe_output_target(req.path)
+    select = target.is_file()
+    folder = target.parent if select else target
+
+    def _launch() -> tuple[bool, str]:
+        if os.name == 'nt':
+            # 【踩坑 2026-10-27】不能列表传参！Python 的 list2cmdline 会给含空格的参数整体加引号，
+            # 变成 `explorer "/select,C:\...\WorkBuddy AI\...\x.md"` —— 开关被包进引号里，
+            # explorer 解析失败就退回默认的「文档」目录（表现为点哪个文件都跳文档）。
+            # 正确形式是 `/select,` 留在引号外，只给路径加引号，所以这里自己拼命令行。
+            # 注意：explorer.exe 即使成功也常返回退出码 1，所以不看 returncode。
+            path = str(target)
+            if '"' in path:
+                return False, '路径含非法字符'
+            subprocess.Popen(f'explorer /select,"{path}"' if select else f'explorer "{path}"')
+        elif sys.platform == 'darwin':
+            subprocess.Popen(['open', '-R', str(target)] if select else ['open', str(target)])
+        else:
+            # Linux：无桌面环境的服务器（将来的 Ubuntu 机房）打不开窗口，直说原因
+            if not (os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY')):
+                return False, '这台机器没有图形界面，无法打开文件夹'
+            opener = shutil.which('xdg-open')
+            if not opener:
+                return False, '缺少 xdg-open，无法打开文件夹'
+            subprocess.Popen([opener, str(folder)])
+        return True, ''
+
+    try:
+        opened, reason = await asyncio.to_thread(_launch)
+    except OSError as e:
+        opened, reason = False, f'调用系统文件管理器失败：{e}'
+    return {"ok": True, "opened": opened, "reason": reason,
+            "path": str(target), "dir": str(folder)}
 
 
 @app.post("/api/upload")
@@ -4860,11 +6742,27 @@ async def api_upload(
         ext = Path(name).suffix.lower()
         if ext not in UPLOAD_EXTS:
             raise HTTPException(400, f'不支持的文件类型：{ext or name}')
-        data = await f.read()
-        if len(data) > MAX_UPLOAD_MB * 1024 * 1024:
-            raise HTTPException(413, f'{name} 超过 {MAX_UPLOAD_MB}MB 上限')
+        # 分块流式落盘 + 边写边限：与 /api/upload/local 同样模式，避免先整读进内存
+        # （超限的多 GB 文件会把 web 进程撑爆）才报 413。
+        cap = MAX_UPLOAD_MB * 1024 * 1024
         target = _unique_upload_path(dest, name)
-        target.write_bytes(data)
+        size = 0
+        try:
+            with open(target, 'wb') as out:
+                while True:
+                    chunk = await f.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    size += len(chunk)
+                    if size > cap:
+                        raise HTTPException(413, f'{name} 超过 {MAX_UPLOAD_MB}MB 上限')
+                    out.write(chunk)
+        except HTTPException:
+            try:
+                target.unlink()
+            except OSError:
+                pass
+            raise
         rel = f"_inbox/{scope}/{batch}/{target.name}"
         saved.append({"id": _attachment_id(scope, rel), "name": target.name, "path": rel})
     if not saved:
@@ -5051,13 +6949,22 @@ async def _start_login(platform: str, restart: bool = False):
                '--no-proxy',
                '--qr-out', str(qr), '--status-file', str(status),
                '--sms-code-file', str(code_file), '--timeout', str(LOGIN_TIMEOUT)]
+    elif backend == 'toutiao':
+        # 扫码后可能要求绑定手机号；必须弹有头窗口让账号本人填写手机号和验证码。
+        cmd = [sys.executable, str(TOUTIAO_SCRIPTS / 'toutiao_publish.py'), 'login',
+               '--qr-out', str(qr), '--status-file', str(status),
+               '--timeout', str(LOGIN_TIMEOUT), '--headed']
     else:
         cmd = [sys.executable, str(SHARED_SCRIPTS / 'web_publisher.py'), 'login-qr',
                '--platform', cfg['wp'], '--qr-out', str(qr), '--status-file', str(status),
                '--timeout', str(LOGIN_TIMEOUT)]
+        if cfg.get('login_window'):
+            # 无扫码平台（X）：弹有头窗口手动登录，前端按 window_login 状态展示提示
+            cmd.append('--headed')
     # 新登录开始 → 清掉旧的 whoami 缓存（登录前可能缓存了「未登录」），避免登录成功后仍读到旧结果
     with _WHOAMI_LOCK:
         _WHOAMI_CACHE.pop(platform, None)
+        _WHOAMI_FAILURES.pop(platform, None)
     log_path = LOGIN_DIR / f'{platform}.log'
     log_file = log_path.open('a', encoding='utf-8')
     login_env = _proxy_env()
@@ -5086,6 +6993,7 @@ async def api_login_status(platform: str):
         # 只清缓存、不改任何登录/检测逻辑。
         with _WHOAMI_LOCK:
             _WHOAMI_CACHE.pop(platform, None)
+            _WHOAMI_FAILURES.pop(platform, None)
     return {'mode': 'qr', **s}
 
 
@@ -5144,9 +7052,11 @@ async def api_save_credentials(platform: str, req: WechatCredentials):
     if not app_id or not app_secret:
         raise HTTPException(400, 'AppID 和 AppSecret 都不能为空')
     _wechat_save_credentials(app_id, app_secret, name=req.name.strip(), author=req.author.strip())
-    ok, msg = _wechat_verify_token()
+    # 验证要真连微信接口（最长 30s）：丢线程池，避免卡住整个事件循环
+    ok, msg = await asyncio.to_thread(_wechat_verify_token)
     with _WHOAMI_LOCK:
         _WHOAMI_CACHE.pop(platform, None)
+        _WHOAMI_FAILURES.pop(platform, None)
     if ok:
         _write_login_marker(platform, 'success', req.name.strip() or '微信公众号')
         return {'ok': True, 'message': '公众号凭证已保存并验证通过'}
@@ -5281,16 +7191,32 @@ async def _check_account_whoami(platform: str, force: bool = False):
             return previous[1] if previous else {
                 'loggedIn': _account_logged_in(platform, cfg), 'name': '', 'avatar': '',
             }
-    marker_path = LOGIN_DIR / f'{process_key}.json'
+    marker_path = (PROJECT_ROOT / 'cookies.json' if backend == 'biliup'
+                   else LOGIN_DIR / f'{process_key}.json')
     def marker_version():
         try:
-            return marker_path.read_bytes()
+            return hashlib.sha256(marker_path.read_bytes()).digest()
         except OSError:
             return None
 
     initial_marker = marker_version()
+    initial_logged_in = _account_logged_in(platform, cfg)
+
+    def remember_failure(status_code: int, detail: str):
+        current_process = LOGIN_PROCESSES.get(process_key)
+        if (marker_version() == initial_marker
+                and _account_logged_in(platform, cfg) == initial_logged_in
+                and not (current_process is not None and current_process.poll() is None)):
+            with _WHOAMI_LOCK:
+                _WHOAMI_FAILURES[platform] = (
+                    time.time(), initial_marker, initial_logged_in, status_code, detail)
+
     with _WHOAMI_LOCK:
         hit = _WHOAMI_CACHE.get(platform)
+        failure = _WHOAMI_FAILURES.get(platform)
+    if (not force and failure and time.time() - failure[0] < WHOAMI_FAILURE_TTL
+            and failure[1] == initial_marker and failure[2] == initial_logged_in):
+        raise HTTPException(failure[3], failure[4])
     cache_ttl = (min(WHOAMI_TTL, 60) if hit and hit[1].get('loggedIn')
                  and (not hit[1].get('name') or not hit[1].get('avatar')) else WHOAMI_TTL)
     if (not force and hit and (time.time() - hit[0]) < cache_ttl
@@ -5305,6 +7231,8 @@ async def _check_account_whoami(platform: str, force: bool = False):
         cmd = [sys.executable, str(SHARED_SCRIPTS / 'weixin_mp_stats.py'), 'whoami', '--no-proxy']
     elif backend == 'douyin':
         cmd = [sys.executable, str(SHARED_SCRIPTS / 'douyin_publish.py'), 'whoami', '--no-proxy']
+    elif backend == 'toutiao':
+        cmd = [sys.executable, str(TOUTIAO_SCRIPTS / 'toutiao_publish.py'), 'whoami']
     else:
         cmd = [sys.executable, str(SHARED_SCRIPTS / 'web_publisher.py'), 'whoami',
                '--platform', cfg['wp']]
@@ -5313,7 +7241,13 @@ async def _check_account_whoami(platform: str, force: bool = False):
                                        capture_output=True, text=True, encoding='utf-8',
                                        timeout=35 if backend == 'xhs' else 40 if backend in ('douyin', 'wechat-oa') else 60)
     except subprocess.TimeoutExpired:
-        raise HTTPException(504, '校验超时（浏览器起不来或网络慢）')
+        detail = '校验超时（浏览器起不来或网络慢）'
+        remember_failure(504, detail)
+        raise HTTPException(504, detail) from None
+    except OSError:
+        detail = '账号校验暂不可用，请检查浏览器、网络及运行环境'
+        remember_failure(502, detail)
+        raise HTTPException(502, detail) from None
     data = {'loggedIn': False, 'name': '', 'avatar': ''}
     confident = False
     for line in reversed((proc.stdout or '').strip().splitlines()):
@@ -5332,13 +7266,16 @@ async def _check_account_whoami(platform: str, force: bool = False):
             or (current_process is not None and current_process.poll() is None)):
         return {'loggedIn': _account_logged_in(platform, cfg), 'name': '', 'avatar': ''}
     if not confident:
-        raise HTTPException(502, '未能确认当前账号身份，请稍后重试校验；原登录状态和账号资料保持不变')
+        detail = '未能确认当前账号身份，请稍后重试校验；原登录状态和账号资料保持不变'
+        remember_failure(502, detail)
+        raise HTTPException(502, detail)
     verified_logged_in = data['loggedIn']
     if backend == 'wechat-oa' and not verified_logged_in and _wechat_has_credentials():
         account = _wechat_web_account()
         data = {'loggedIn': True, 'name': account.get('name', '') or '微信公众号', 'avatar': ''}
     with _WHOAMI_LOCK:
         _WHOAMI_CACHE[platform] = (time.time(), data)
+        _WHOAMI_FAILURES.pop(platform, None)
     # 回写标记：确认已登录 → 快速路径（/api/accounts、/api/analytics/platforms）此后也正确；
     # biliup 走 cookies.json 判定，不用标记文件。
     if backend != 'biliup':
@@ -5387,7 +7324,17 @@ async def api_logout(platform: str):
             deleted.append('WeixinMpProfile')
         with _WHOAMI_LOCK:
             _WHOAMI_CACHE.pop(platform, None)
+            _WHOAMI_FAILURES.pop(platform, None)
         return {'ok': True, 'deleted': deleted}
+    proc = LOGIN_PROCESSES.pop(platform, None)
+    if proc is not None and proc.poll() is None:
+        # 与上面公众号分支同理：停掉仍在跑的登录进程，否则它会把 success 标记
+        # 又写回 {platform}.json，账号在退出后“复活”成已登录。
+        try:
+            proc.terminate()
+            await asyncio.to_thread(proc.wait, timeout=5)
+        except Exception:
+            pass
     prof_name = cfg.get('profile')
     if prof_name:
         pdir = (BROWSER_PROFILES / prof_name).resolve()
@@ -5409,12 +7356,13 @@ async def api_logout(platform: str):
             pass
     with _WHOAMI_LOCK:
         _WHOAMI_CACHE.pop(platform, None)
+        _WHOAMI_FAILURES.pop(platform, None)
     return {'ok': True, 'deleted': deleted}
 
 
 # 归因层：可抓创作数据的平台（多数走 Playwright 登录态；bilibili 用 biliup cookies 不起浏览器、
 # wechat-oa 走 mp 后台会话 Playwright 拦截数据 XHR）
-ANALYTICS_PLATFORMS = {"xiaohongshu", "douyin", "kuaishou", "zhihu", "weixin-channels", "bilibili", "wechat-oa"}
+ANALYTICS_PLATFORMS = {"xiaohongshu", "douyin", "kuaishou", "zhihu", "weixin-channels", "bilibili", "wechat-oa", "juejin", "twitter-x", "toutiao"}
 _analytics_inflight: dict[str, asyncio.Task] = {}
 
 
@@ -5625,6 +7573,216 @@ async def api_douyin_export(name: str):
     )
 
 
+# ── 海外选题情报（skill-overseas-intel / skills/shared/scripts/weir_intel.py）──
+# Weir 提供 X / Reddit 公开数据，一套 key 通用，按返回条数计费。子进程调用与抖音一致。
+OVERSEAS_OUT = PROJECT_ROOT / "outputs" / "_weir"
+OVERSEAS_MODES = ("x-search", "reddit-search", "x-user", "reddit-user", "subreddit")
+
+
+class OverseasRunReq(BaseModel):
+    mode: str
+    query: str = ""
+    subreddit: str = ""
+    user: str = ""
+    lang: str = ""
+    sort: str = ""
+    time_window: str = ""
+    min_likes: int = 0
+    limit: int = 20
+    push: bool = True
+
+
+def _overseas_key_ready() -> bool:
+    """WEIR_API_KEY 是否已配置（占位符不算）。"""
+    return _key_configured({"env": "WEIR_API_KEY", "aliases": []}, _read_env())
+
+
+_OVERSEAS_USAGE_CACHE: dict = {"ts": 0.0, "data": None, "error": ""}
+
+
+def _overseas_usage(force: bool = False) -> dict | None:
+    """查余额（免费调用，30 秒缓存，避免每次开页都打一次网络）。"""
+    now = time.time()
+    if not force and _OVERSEAS_USAGE_CACHE["data"] and now - _OVERSEAS_USAGE_CACHE["ts"] < 30:
+        return _OVERSEAS_USAGE_CACHE["data"]
+    script = SHARED_SCRIPTS / "weir_intel.py"
+    if not script.is_file() or not _overseas_key_ready():
+        return None
+    try:
+        # 子进程输出是 UTF-8（脚本自己 reconfigure 过），Windows 默认 GBK 解码会炸
+        r = subprocess.run([sys.executable, str(script), "usage", "--json"],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           timeout=45, cwd=str(PROJECT_ROOT), env=_proxy_env())
+        if r.returncode != 0:
+            _OVERSEAS_USAGE_CACHE["error"] = ((r.stderr or r.stdout or "")[-300:]
+                                              or f"退出码 {r.returncode}")
+            return None
+        # usage --json 打的是缩进多行 JSON，整段解析；别只取最后一行（那是个 "}"）
+        data = json.loads((r.stdout or "").strip())
+    except (OSError, subprocess.TimeoutExpired, ValueError, IndexError) as e:
+        _OVERSEAS_USAGE_CACHE["error"] = str(e)[:300]
+        return None
+    _OVERSEAS_USAGE_CACHE.update(ts=now, data=data, error="")
+    return data
+
+
+def _overseas_runs(limit: int = 30) -> list:
+    """按修改时间倒序列出已采集的 JSON 产出。"""
+    if not OVERSEAS_OUT.is_dir():
+        return []
+    files = sorted(OVERSEAS_OUT.glob("*.json"),
+                   key=lambda p: p.stat().st_mtime, reverse=True)[:limit]
+    out = []
+    for f in files:
+        try:
+            d = json.loads(f.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        out.append({
+            "file": f.name,
+            "kind": d.get("kind") or "",
+            "key": d.get("key") or "",
+            "count": d.get("count") or 0,
+            "at": d.get("collected_at") or "",
+            "size": f.stat().st_size,
+        })
+    return out
+
+
+@app.get("/api/overseas/status")
+async def api_overseas_status():
+    """Weir key 是否就绪 + 余额 + 历史采集记录。"""
+    return {
+        "has_key": _overseas_key_ready(),
+        "usage": _overseas_usage(),
+        "runs": _overseas_runs(),
+    }
+
+
+@app.get("/api/overseas/usage")
+async def api_overseas_usage():
+    """强制刷新余额（免费）。"""
+    data = _overseas_usage(force=True)
+    if data is None:
+        raise HTTPException(400, "查询余额失败：" + (_OVERSEAS_USAGE_CACHE.get("error") or
+                                                    "检查 WEIR_API_KEY 与网络"))
+    return data
+
+
+@app.post("/api/overseas/run")
+async def api_overseas_run(req: OverseasRunReq):
+    """跑一次采集：子进程调 weir_intel.py，读回它刚写出的 JSON 返回给前端。"""
+    mode = (req.mode or "").strip()
+    if mode not in OVERSEAS_MODES:
+        raise HTTPException(400, "不支持的采集类型")
+    if not _overseas_key_ready():
+        raise HTTPException(400, "未配置 WEIR_API_KEY，请先在「海外选题情报」技能里填写")
+
+    script = SHARED_SCRIPTS / "weir_intel.py"
+    if not script.is_file():
+        raise HTTPException(500, "缺少 skills/shared/scripts/weir_intel.py")
+
+    limit = max(1, min(100, req.limit or 20))
+    cmd = [sys.executable, str(script), mode, "--limit", str(limit)]
+    if mode == "x-search":
+        if not req.query.strip():
+            raise HTTPException(400, "请填写搜索关键词")
+        cmd += ["--query", req.query.strip()]
+        if req.lang.strip():
+            cmd += ["--lang", req.lang.strip()]
+        if req.min_likes > 0:
+            cmd += ["--min-likes", str(req.min_likes)]
+        if req.sort in ("latest", "top"):
+            cmd += ["--sort", req.sort]
+    elif mode == "reddit-search":
+        if not req.query.strip():
+            raise HTTPException(400, "请填写搜索关键词")
+        cmd += ["--query", req.query.strip()]
+        if req.subreddit.strip():
+            cmd += ["--subreddit", req.subreddit.strip().removeprefix("r/")]
+        if req.sort in ("relevance", "hot", "top", "new", "comments"):
+            cmd += ["--sort", req.sort]
+        if req.time_window in ("hour", "day", "week", "month", "year", "all"):
+            cmd += ["--time", req.time_window]
+    elif mode == "x-user":
+        if not req.user.strip():
+            raise HTTPException(400, "请填写 X 账号（@handle）")
+        cmd += ["--user", req.user.strip()]
+    elif mode == "reddit-user":
+        if not req.user.strip():
+            raise HTTPException(400, "请填写 Reddit 用户名")
+        cmd += ["--user", req.user.strip()]
+    else:  # subreddit
+        if not req.subreddit.strip():
+            raise HTTPException(400, "请填写子版块名（不带 r/）")
+        cmd += ["--name", req.subreddit.strip().removeprefix("r/"), "--posts"]
+        if req.sort in ("hot", "new", "rising", "top", "controversial"):
+            cmd += ["--sort", req.sort]
+    if not req.push:
+        cmd.append("--no-push")
+
+    before = {p.name for p in OVERSEAS_OUT.glob("*.json")} if OVERSEAS_OUT.is_dir() else set()
+
+    def _run():
+        # 输出含中文（“落盘 / 入库”），显式 UTF-8，别让 Windows 默认 GBK 解码炸掉
+        return subprocess.run(cmd, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace",
+                              cwd=str(PROJECT_ROOT), timeout=300, env=_proxy_env())
+
+    try:
+        r = await asyncio.to_thread(_run)
+    except subprocess.TimeoutExpired:
+        raise HTTPException(504, "采集超时（>5 分钟），请减小 limit 重试")
+
+    log = ((r.stdout or "") + "\n" + (r.stderr or "")).strip()[-2000:]
+    if r.returncode != 0:
+        raise HTTPException(500, "采集失败：" + (log[-500:] or f"退出码 {r.returncode}"))
+
+    new_files = [p for p in OVERSEAS_OUT.glob("*.json") if p.name not in before]
+    if not new_files:
+        raise HTTPException(500, "采集结束但没找到产出文件：" + log[-300:])
+    newest = max(new_files, key=lambda p: p.stat().st_mtime)
+    try:
+        data = json.loads(newest.read_text(encoding="utf-8"))
+    except Exception as e:
+        raise HTTPException(500, f"产出文件解析失败：{e}")
+
+    items = data.get("items") or []
+    likes = [i.get("stats", {}).get("likes") for i in items]
+    likes = [x for x in likes if isinstance(x, int)]
+    credits = None
+    m = re.search(r"本次扣 (\d+) 积分，剩余 (\d+)", log)
+    if m:
+        credits = {"charged": int(m.group(1)), "remaining": int(m.group(2))}
+        _OVERSEAS_USAGE_CACHE["data"] = None  # 余额变了，下次重新查
+    return {
+        "ok": True,
+        "file": newest.name,
+        "kind": data.get("kind") or mode,
+        "count": len(items),
+        "items": items[:300],
+        "truncated": len(items) > 300,
+        "pushed": req.push,
+        "credits": credits,
+        "summary": {
+            "total_likes": sum(likes) if likes else 0,
+            "max_likes": max(likes) if likes else 0,
+            "avg_likes": int(sum(likes) / len(likes)) if likes else 0,
+        },
+        "log": log,
+    }
+
+
+@app.get("/api/overseas/download/{name}")
+async def api_overseas_download(name: str):
+    """下载某次采集的 JSON。文件名做了目录穿越防护。"""
+    root = OVERSEAS_OUT.resolve()
+    fp = (OVERSEAS_OUT / name).resolve()
+    if root not in fp.parents or not fp.is_file():
+        raise HTTPException(404, "文件不存在")
+    return FileResponse(fp, media_type="application/json", filename=fp.name)
+
+
 @app.get("/api/analytics/platforms")
 async def api_analytics_platforms():
     """列出支持抓数据的平台 + 各自登录态（前端据此渲染平台选择器）。"""
@@ -5660,6 +7818,13 @@ async def _fetch_analytics(platform: str):
     if platform == "bilibili":
         cmd = [sys.executable, str(SHARED_SCRIPTS / "bili_login.py"), "stats",
                "--cookie", str(PROJECT_ROOT / "cookies.json")]
+    elif platform == "twitter-x":
+        # X 官方 API 免费层已取消（followers_count 也不再开放）→ 读个人主页 DOM（x_stats.py）。
+        cmd = [sys.executable, str(SHARED_SCRIPTS / "x_stats.py"), "fetch"]
+    elif platform == "juejin":
+        # 掘金走公开 JSON 接口（juejin_stats.py：账号概览需登录 cookie、文章列表免登录），
+        # 比 Playwright 解析 DOM 快且稳；cookie 由脚本自己从 JuejinProfile 读取。
+        cmd = [sys.executable, str(SHARED_SCRIPTS / "juejin_stats.py"), "fetch"]
     elif platform == "wechat-oa":
         # 公众号数据走「后台网页端」(mp.weixin.qq.com 管理员会话 + Playwright 拦截数据 XHR)：
         # 开发者 datacube 接口需认证+群发+接口权限，多数号取不到；后台端有登录态即可看到发表记录/数据。
@@ -5706,6 +7871,40 @@ class PublishRequest(BaseModel):
     body: str = ''
     media: list[str] = []
     tags: str = ''
+    persona: str = ''
+    # 存草稿：仅今日头条支持；其他平台收到草稿请求时明确拒绝。
+    draft: bool = False
+
+
+class ManualPublishRequest(BaseModel):
+    title: str = Field(default='', max_length=1000)
+    body: str = Field(default='', max_length=100000)
+    tags: str = Field(default='', max_length=2000)
+    media: list[str] = Field(default_factory=list, max_length=32)
+    reviewed: StrictBool = False
+
+
+@app.get("/api/publishing-policy")
+def api_publishing_policy():
+    mode = publishing_mode(read_settings(ENV_FILE))
+    return {"mode": mode, "automaticSubmission": mode == "automated"}
+
+
+def _require_automated_publishing() -> None:
+    if publishing_mode(read_settings(ENV_FILE)) != "automated":
+        raise HTTPException(403, '当前为人工发布模式，请审核后复制或导出，在平台官方发布页亲自提交')
+
+
+@app.post("/api/manual-publish/{platform}/export")
+def api_manual_publish_export(platform: str, req: ManualPublishRequest):
+    """Build a local handoff package; never contact a platform or mark it published."""
+    try:
+        package = build_package(OUTPUTS_DIR, platform, req.title, req.body,
+                                req.tags, req.media, req.reviewed)
+    except ValueError as error:
+        raise HTTPException(400, str(error)) from error
+    return {"path": package.relative_to(OUTPUTS_DIR.resolve()).as_posix(),
+            "filename": package.name, "published": False}
 
 
 def _write_publish_status(status_file: Path, state: str, message: str = '') -> None:
@@ -5731,8 +7930,27 @@ def _read_publish_status(platform: str) -> dict:
     return {'state': 'unknown', 'message': ''}
 
 
+def _record_successful_publish(title: str, body: str, cfg: dict, profile: str = '',
+                               tags: str = '', ptype: str = '',
+                               status: str = 'published') -> None:
+    try:
+        scripts_dir = str(SHARED_SCRIPTS)
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import calendar_ops
+        with _schedule_lock():
+            calendar_ops.record_publish(cfg['name'], title, note=body[:200],
+                                        tags=tags, ptype=ptype,
+                                        source='publish-page', profile=profile,
+                                        data_path=SCHEDULE_FILE, forward_log=status == 'published',
+                                        status=status)
+    except Exception:
+        pass
+
+
 def _run_publish_bg(platform: str, cmd: list, title: str, body: str, cfg: dict,
-                    status_file: Path, code_file: Path) -> None:
+                    status_file: Path, code_file: Path, profile: str = '',
+                    tags: str = '', ptype: str = '') -> None:
     """后台线程跑发布脚本（脚本自身把 starting/sms_required/verifying/success/error 写进 status_file）。
     结束后兜底补写终态 + 记 _publish.log + 成功则回流排期。"""
     ok = False
@@ -5761,19 +7979,12 @@ def _run_publish_bg(platform: str, cmd: list, title: str, body: str, cfg: dict,
     except OSError:
         pass
     if ok:
-        try:
-            items = _read_schedule()
-            items.append({'id': uuid.uuid4().hex[:12], 'title': title,
-                          'date': time.strftime('%Y-%m-%d'), 'platform': cfg['name'],
-                          'time': time.strftime('%H:%M'), 'status': 'published', 'note': body[:200],
-                          'kind': 'content', 'source': 'publish-page'})
-            _write_schedule(items)
-        except Exception:
-            pass
+        _record_successful_publish(title, body, cfg, profile, tags, ptype)
 
 
 def _start_async_publish(platform: str, cmd: list, title: str, body: str, cfg: dict,
-                         status_file: Path, code_file: Path) -> dict:
+                         status_file: Path, code_file: Path, profile: str = '',
+                         tags: str = '', ptype: str = '') -> dict:
     """启动异步发布：清旧码/状态 → 起后台线程 → 立即返回。前端轮询 /api/publish/{p}/status，
     遇 sms_required 弹输入框、提交到 /api/publish/{p}/sms。"""
     try:
@@ -5782,7 +7993,7 @@ def _start_async_publish(platform: str, cmd: list, title: str, body: str, cfg: d
         pass
     _write_publish_status(status_file, 'starting', '发布中…（若触发风控会要求短信验证）')
     threading.Thread(target=_run_publish_bg,
-                     args=(platform, cmd, title, body, cfg, status_file, code_file),
+                     args=(platform, cmd, title, body, cfg, status_file, code_file, profile, tags, ptype),
                      daemon=True).start()
     # 关键：**不返回 ok:true**——这只是「已启动」的应答，真正结果要靠轮询 /status。
     # 若这里给 ok:true，旧前端会把它当「已发布」立刻显示成功（假成功 bug，真机踩过）。
@@ -5800,6 +8011,7 @@ async def api_publish_status(platform: str):
 @app.post("/api/publish/{platform}/sms")
 async def api_publish_sms(platform: str, req: SmsCodeRequest):
     """发布触发短信墙时回填验证码（写发布 runner 轮询的一次性验证码文件）。"""
+    _require_automated_publishing()
     if platform not in LOGIN_RUNNERS:
         raise HTTPException(404, '未知平台')
     code = ''.join(ch for ch in (req.code or '') if ch.isdigit())
@@ -5813,14 +8025,20 @@ async def api_publish_sms(platform: str, req: SmsCodeRequest):
 @app.post("/api/publish/{platform}")
 async def api_publish(platform: str, req: PublishRequest):
     """一键发布：分发到对应 publisher 脚本真发（--exec）。二次确认在前端。"""
+    _require_automated_publishing()
     cfg = LOGIN_RUNNERS.get(platform)
     if not cfg:
         raise HTTPException(404, '未知平台')
     backend = cfg['backend']
     if backend == 'unsupported':
         raise HTTPException(400, f"{cfg['name']} 暂不支持一键发布")
+    profile = (req.persona or '').strip()
+    if profile and (not valid_persona_name(profile) or not profile_exists(profile)):
+        raise HTTPException(400, '选择的画像不存在或名称非法')
     if not req.title.strip() and not req.body.strip():
         raise HTTPException(400, '标题/正文不能为空')
+    if req.draft and platform != 'toutiao':
+        raise HTTPException(400, '此平台不支持存草稿，未提交；请明确选择发布方式')
     imgs, vids = [], []
     for rel in req.media or []:
         full = _safe_output_path(rel)
@@ -5837,16 +8055,19 @@ async def api_publish(platform: str, req: PublishRequest):
         raise HTTPException(400, f"{cfg['name']} 只能发视频，请附带一个视频文件")
     title = req.title.strip() or req.body.strip()[:20]
     tags = req.tags or ''
+    # 仅今日头条支持草稿；其他平台的草稿请求已在上面拒绝。
+    is_draft = platform == 'toutiao' and req.draft
+    publish_type = '视频' if vids else ('文章' if platform == 'wechat-oa' else '图文')
     py = sys.executable
     if platform == 'xiaohongshu':
         base = [py, str(SHARED_SCRIPTS / 'xhs_publish.py')]
         cmd = base + ['publish-video', '--no-proxy', '--video', vids[0]] if vids else base + ['publish', '--no-proxy', '--images', ','.join(imgs)]
         cmd += ['--title', title, '--content', req.body, '--tags', tags, '--exec']
     elif platform == 'bilibili':
-        # B站投稿：直接调 biliup CLI（需 cookies.json，PATH 上有 biliup）。必须视频；
+        # B站投稿使用当前解释器的 biliup，避免系统 PATH 指到另一套环境。
         # tid=36「知识」；B站投稿必须≥1 标签，无则兜底「日常」。
         bili_tag = tags.replace('#', '').replace('，', ',').strip().strip(',') or '日常'
-        cmd = ['biliup', '-u', str(PROJECT_ROOT / 'cookies.json'), 'upload', vids[0],
+        cmd = [py, '-m', 'biliup', '-u', str(PROJECT_ROOT / 'cookies.json'), 'upload', vids[0],
                '--title', title[:80], '--tid', '36', '--copyright', '1', '--tag', bili_tag]
         if req.body.strip():
             cmd += ['--desc', req.body[:2000]]
@@ -5859,7 +8080,17 @@ async def api_publish(platform: str, req: PublishRequest):
         status_file = PUBLISH_DIR / 'douyin.json'
         code_file = PUBLISH_DIR / 'douyin.code'
         cmd += ['--status-file', str(status_file), '--sms-code-file', str(code_file)]
-        return _start_async_publish(platform, cmd, title, req.body, cfg, status_file, code_file)
+        return _start_async_publish(platform, cmd, title, req.body, cfg, status_file, code_file,
+                                    profile, tags, publish_type)
+    elif platform == 'toutiao':
+        # 头条图文：正文走 --content 直传（不落临时文件）。一键发布 → --exec；
+        # 发布页选了「存草稿」时改用 --draft（只落后台草稿箱，不点发布按钮）。
+        # 附件图片全部走 --images 插进正文（头条会自动取正文首图作封面）。
+        cmd = [py, str(TOUTIAO_SCRIPTS / 'toutiao_publish.py'),
+               '--content', req.body, '--title', title, '--tags', tags]
+        if imgs:
+            cmd += ['--images', ','.join(imgs)]
+        cmd.append('--draft' if is_draft else '--exec')
     elif platform == 'wechat-oa':
         # 微信公众号：走「后台会话」发布（免 AppID/AppSecret、免 IP 白名单）。
         # 正文 MD → 公众号 HTML（skill 排版器）→ 会话建草稿（weixin_mp_stats.py publish，内嵌图传 mp CDN）。
@@ -5879,10 +8110,11 @@ async def api_publish(platform: str, req: PublishRequest):
         if extra_imgs:
             body_md += "\n\n" + "\n\n".join(f'![]({p})' for p in extra_imgs)
         md_path.write_text(f"# {title}\n\n{body_md}\n", encoding='utf-8')
-        conv = subprocess.run([py, str(WECHAT_SKILL_SCRIPTS / 'html_converter.py'),
-                               str(md_path), '-o', str(html_path)],
-                              cwd=str(PROJECT_ROOT), env=_proxy_env(),
-                              capture_output=True, text=True, timeout=60)
+        conv = await asyncio.to_thread(
+            subprocess.run, [py, str(WECHAT_SKILL_SCRIPTS / 'html_converter.py'),
+                             str(md_path), '-o', str(html_path)],
+            cwd=str(PROJECT_ROOT), env=_proxy_env(),
+            capture_output=True, text=True, timeout=60)
         if conv.returncode != 0 or not html_path.is_file():
             raise HTTPException(500, f"排版失败：{(conv.stderr or conv.stdout or '')[-200:]}")
         wx_proxy = os.environ.get('EASEL_PROXY') or os.environ.get('https_proxy') or ''
@@ -5898,14 +8130,26 @@ async def api_publish(platform: str, req: PublishRequest):
             cmd += ['--media', media]
     # 公众号走后台会话（Playwright，脚本自带 --proxy，默认直连）；其余平台走 _publish_env
     pub_env = _proxy_env() if platform == 'wechat-oa' else _publish_env()
+    capture = {}
+    if platform == 'toutiao':
+        pub_env = dict(pub_env, PYTHONIOENCODING='utf-8')
+        capture = {'encoding': 'utf-8', 'errors': 'replace'}
     try:
         proc = await asyncio.to_thread(subprocess.run, cmd, cwd=str(PROJECT_ROOT), env=pub_env,
-                                       capture_output=True, text=True, timeout=600)
+                                       capture_output=True, text=True, timeout=600, **capture)
     except subprocess.TimeoutExpired:
         raise HTTPException(504, '发布超时（媒体处理慢或流程卡住）')
     ok = proc.returncode == 0
     tail = (proc.stderr or proc.stdout or '').strip().splitlines()
     detail = '\n'.join(tail[-8:])
+    if platform == 'toutiao' and ok:
+        try:
+            receipt = json.loads(proc.stdout or '')
+            ok = isinstance(receipt, dict) and receipt.get('draft_saved' if is_draft else 'published') is True
+        except (ValueError, TypeError):
+            ok = False
+        if not ok:
+            detail = '操作结果未核实，请到平台后台核对，先别重试。'
     try:
         with (OUTPUTS_DIR / '_publish.log').open('a', encoding='utf-8') as lf:
             lf.write(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} {platform} rc={proc.returncode} ok={ok} =====\n")
@@ -5915,16 +8159,10 @@ async def api_publish(platform: str, req: PublishRequest):
     except Exception:
         pass
     if ok:
-        try:
-            items = _read_schedule()
-            items.append({'id': uuid.uuid4().hex[:12], 'title': title,
-                          'date': time.strftime('%Y-%m-%d'), 'platform': cfg['name'],
-                          'time': time.strftime('%H:%M'), 'status': 'published',
-                          'note': req.body[:200], 'kind': 'content', 'source': 'publish-page'})
-            _write_schedule(items)
-        except Exception:
-            pass
-    return {'ok': ok, 'message': '发布成功' if ok else '发布失败（见 detail）', 'detail': detail}
+        _record_successful_publish(title, req.body, cfg, profile, tags, publish_type,
+                                   status='draft' if is_draft else 'published')
+    return {'ok': ok, 'message': ('已存草稿' if is_draft else '发布成功') if ok else '发布失败（见 detail）',
+            'detail': detail}
 
 
 class ProfileBuildRequest(BaseModel):
@@ -6064,6 +8302,7 @@ async def api_delete_session(session_key: str):
     if session_key in _RUNNING_CHAT or _session_lock(session_key).locked():
         raise HTTPException(409, "请先停止当前对话再删除")
     record = harness_store.binding(SESSIONS_DIR, session_key)
+    _handoff_path(session_key).unlink(missing_ok=True)   # 换引擎留下的交接文字别留着
     if record and record.get("runtime") != "openclaw":
         from easel.harnesses.rpc import close_sessions
         await close_sessions(session_key)
@@ -6092,27 +8331,15 @@ async def api_delete_session(session_key: str):
     return {'deleted': False, 'reason': 'session not found'}
 
 
-TREND_SOURCES: dict[str, tuple[str, str | None]] = {
-    "weibo": ("https://v2.xxapi.cn/api/weibohot", "https://60s.viki.moe/v2/weibo"),
-    "douyin": ("https://v2.xxapi.cn/api/douyinhot", "https://60s.viki.moe/v2/douyin"),
-    "zhihu": ("https://api.zhihu.com/topstory/hot-list?limit=50", "https://60s.viki.moe/v2/zhihu"),
-    "bilibili": ("https://v2.xxapi.cn/api/bilibilihot", "https://60s.viki.moe/v2/bili"),
-    "baidu": ("https://v2.xxapi.cn/api/baiduhot", "https://60s.viki.moe/v2/baidu/hot"),
-    "toutiao": ("https://www.toutiao.com/hot-event/hot-board/?origin=toutiao_pc",
-                "https://60s.viki.moe/v2/toutiao"),
-}
-TREND_LABELS = {
-    "weibo": "微博",
-    "douyin": "抖音",
-    "zhihu": "知乎",
-    "bilibili": "B站",
-    "baidu": "百度",
-    "toutiao": "头条",
-}
-_TREND_CACHE: dict[str, tuple[float, list]] = {}
-_HOT_TITLE_KEYS = ("title", "Title", "word", "name", "keyword")
-_HOT_HOT_KEYS = ("hot", "hot_value", "HotValue", "hotValue", "num", "detail_text")
-_HOT_URL_KEYS = ("url", "Url", "link", "mobil_url")
+# Source commands/URLs are loaded exclusively from a trusted local configuration file.
+# The browser only selects registered IDs; it cannot supply executable commands.
+from easel.trends.service import TrendService, failure_group as trend_failure_group
+from easel.trends.sources import ConfigError as TrendConfigError, load_sources as load_trend_sources
+from easel.trends import management as trend_management
+from easel.trends.protocol import CollectorError as TrendCollectorError, safe_json as trend_safe_json
+from easel.trends.protocol import MAX_MANAGEMENT_BYTES
+
+_TREND_SERVICE = TrendService()
 
 # ---- 热点雷达 · 共鸣度打分 ----
 # 用户赛道是抖音/公众号图文故事（家庭纠纷、朋友相处、亲子教育、工作、情感共情），而平台总榜天然被
@@ -6207,68 +8434,61 @@ def _resonance_score(title: str) -> int:
     return score
 
 
-def _http_get_json(url: str, timeout: int = 8):
-    req = urllib.request.Request(url, headers={
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36",
-        "Accept": "application/json, text/plain, */*",
-    })
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read().decode("utf-8", "replace"))
+def _trend_registry():
+    warnings = []
+    try:
+        environment = read_settings(ENV_FILE)
+        sources = load_trend_sources(PROJECT_ROOT, environment, warnings=warnings)
+        return sources, environment, warnings
+    except Exception:
+        return [], {}, ["热点配置暂时无法读取，请检查本地配置；其他工作台功能不受影响。"]
 
 
-def _pick_str(data: object, keys: tuple[str, ...]) -> str:
-    if not isinstance(data, dict):
-        return ""
-    for key in keys:
-        value = data.get(key)
-        if isinstance(value, (int, float)) and not isinstance(value, bool):
-            return str(value)
-        if isinstance(value, str) and value.strip():
-            return value.strip()
-    return ""
+@app.get("/api/trends/sources")
+async def api_trend_sources():
+    sources, _, warnings = _trend_registry()
+    return {"version": 1, "sources": [source.public() for source in sources], "warnings": warnings}
 
 
-def _trend_web_url(url: str) -> str:
-    match = re.fullmatch(r'https?://api\.zhihu\.com/questions/(\d+)', url)
-    return f'https://www.zhihu.com/question/{match.group(1)}' if match else url
+def _trend_manager_guard(request: Request):
+    # Check the real transport peer even when Origin/Host have been forged by a remote client.
+    if not _loopback_peer(request) or (request.headers.get("origin") and request.headers["origin"] not in _LOCAL_ORIGINS):
+        raise HTTPException(403, "数据源管理仅允许本机操作")
 
 
-def _parse_hot(obj: object) -> list[dict]:
-    data = obj.get("data") if isinstance(obj, dict) else None
-    if isinstance(data, dict):
-        data = data.get("data") or data.get("list") or []
-    out: list[dict] = []
-    if not isinstance(data, list):
-        return out
-    for item in data:
-        if isinstance(item, str):
-            if item.strip():
-                out.append({"title": item.strip(), "hot": "", "url": ""})
-            continue
-        if not isinstance(item, dict):
-            continue
-        target = item.get("target") if isinstance(item.get("target"), dict) else {}
-        title = _pick_str(item, _HOT_TITLE_KEYS) or _pick_str(target, _HOT_TITLE_KEYS)
-        if not title:
-            continue
-        hot = _pick_str(item, _HOT_HOT_KEYS) or _pick_str(target.get("metrics_area"), ("text",))
-        url = _pick_str(item, _HOT_URL_KEYS) or _pick_str(target, _HOT_URL_KEYS)
-        out.append({"title": title, "hot": hot, "url": _trend_web_url(url)})
-    return out
+@app.get("/api/trends/manage")
+async def api_trend_manage(request: Request):
+    _trend_manager_guard(request)
+    try:
+        return await asyncio.to_thread(trend_management.describe, PROJECT_ROOT, read_settings(ENV_FILE))
+    except Exception:
+        raise HTTPException(409, "无法读取数据源管理配置，请修复本地配置文件后重试") from None
 
 
-def _fetch_platform(pf: str) -> list[dict]:
-    primary, backup = TREND_SOURCES.get(pf, (None, None))
-    for url in (primary, backup):
-        if not url:
-            continue
-        try:
-            items = _parse_hot(_http_get_json(url))
-            if items:
-                return items
-        except Exception:
-            continue
-    return []
+@app.post("/api/trends/manage")
+async def api_trend_manage_write(request: Request):
+    _trend_manager_guard(request)
+    length = request.headers.get("content-length", "")
+    if length and (not length.isascii() or not length.isdigit() or len(length) > 10):
+        raise HTTPException(400, "无效的请求长度")
+    if length.isdigit() and int(length) > MAX_MANAGEMENT_BYTES:
+        raise HTTPException(413, "数据源操作最多 256 KiB")
+    raw = bytearray()
+    async for chunk in request.stream():
+        if len(raw) + len(chunk) > MAX_MANAGEMENT_BYTES:
+            raise HTTPException(413, "数据源操作最多 256 KiB")
+        raw.extend(chunk)
+    try:
+        value = trend_safe_json(bytes(raw), MAX_MANAGEMENT_BYTES)
+        if not isinstance(value, dict):
+            raise TrendConfigError("数据源操作必须是对象")
+        return await asyncio.to_thread(trend_management.update, PROJECT_ROOT, read_settings(ENV_FILE), value)
+    except TrendConfigError as error:
+        raise HTTPException(400, str(error)) from None
+    except TrendCollectorError:
+        raise HTTPException(400, "数据源操作不是有效 JSON 或字段过深") from None
+    except Exception:
+        raise HTTPException(409, "配置保存失败，原配置已保留，请检查文件权限或修复配置") from None
 
 
 def _resonance_group(groups: list[dict], limit: int) -> dict:
@@ -6302,39 +8522,42 @@ def _resonance_group(groups: list[dict], limit: int) -> dict:
 
 
 @app.get("/api/trends")
-async def api_trends(platforms: str = "weibo,douyin,zhihu", limit: int = 12, mode: str = "all"):
-    pfs = [p.strip() for p in platforms.split(",") if p.strip() in TREND_SOURCES]
-    now = time.time()
-    loop = asyncio.get_event_loop()
-    cap = max(1, min(limit, 30))
-    # resonance 要按共鸣度重排，候选池得放宽到 30 条：家庭/情感/人际这类话题在平台总榜里常排在
-    # 20 名开外，只拿前 cap 条（前端 limit=15）会在打分前就被截掉。输出仍按 cap 截断。
-    window = 30 if mode == "resonance" else cap
-    result = []
-    for pf in pfs:
-        c = _TREND_CACHE.get(pf)
-        if c and now - c[0] < 300:
-            items = c[1]
-        else:
-            items = await loop.run_in_executor(None, _fetch_platform, pf)
-            if items:
-                _TREND_CACHE[pf] = (now, items)
-            elif c:
-                items = c[1]
-        result.append({
-            "platform": pf,
-            "label": TREND_LABELS.get(pf, pf),
-            "items": items[:window],
-            "ok": bool(items),
-        })
+async def api_trends(platforms: str | None = None, limit: int = 12, mode: str = "all"):
+    if platforms is not None and len(platforms) > 8192:
+        raise HTTPException(400, "数据源查询过长")
+    sources, environment, warnings = _trend_registry()
+    registry = {source.id: source for source in sources}
+    selected = ([source.id for source in sources if source.default] if platforms is None else
+                list(dict.fromkeys(p.strip() for p in platforms.split(",") if p.strip() in registry)))
+    results = await asyncio.gather(*(
+        asyncio.to_thread(_TREND_SERVICE.get, registry[identifier], environment, (30 if mode == "resonance" else max(1, min(limit, 30))))
+        for identifier in selected), return_exceptions=True)
+    groups = [result if isinstance(result, dict) else trend_failure_group(registry[identifier])
+              for identifier, result in zip(selected, results)]
     if mode == "resonance":
-        return {"trends": [_resonance_group(result, cap)], "updated": int(now), "mode": "resonance"}
-    return {"trends": result, "updated": int(now)}
+        group = _resonance_group(groups, max(1, min(limit, 30)))
+        stale = any(g.get("stale", False) for g in groups)
+        errors = [g.get("error") for g in groups if g.get("error")]
+        group.update(status="stale" if stale else "fresh" if group["ok"] else "error",
+                     stale=stale, fetched_at=max((g.get("fetched_at") or "" for g in groups), default="") or None,
+                     last_attempt_at=max((g.get("last_attempt_at", 0) for g in groups), default=0),
+                     error=errors[0] if errors else None)
+        groups = [group]
+    return {"version": 1, "trends": groups, "updated": int(time.time()), "warnings": warnings,
+            **({"mode": mode} if mode == "resonance" else {})}
 
 
 SCHEDULE_FILE = OUTPUTS_DIR / "_schedule.json"
 SCHEDULE_STATUSES = {"idea", "draft", "scheduled", "published"}
 SCHEDULE_KINDS = {"content", "event"}
+
+# _schedule.json 读-改-写串行化：发布回流（后台线程 _run_publish_bg + 事件循环上的
+# api_publish 成功路径）与增删改端点并发时，不加锁会互相覆盖丢记录。
+_SCHEDULE_LOCK = threading.Lock()
+
+
+def _schedule_lock() -> threading.Lock:
+    return _SCHEDULE_LOCK
 
 
 def _read_schedule() -> list[dict]:
@@ -6375,58 +8598,61 @@ async def api_schedule_list():
 
 @app.post("/api/schedule")
 async def api_schedule_create(req: ScheduleItem):
-    items = _read_schedule()
-    kind = req.kind if req.kind in SCHEDULE_KINDS else "content"
-    st = req.status if req.status in SCHEDULE_STATUSES else "idea"
-    item = {
-        "id": uuid.uuid4().hex[:12],
-        "title": req.title.strip() or ("未命名活动" if kind == "event" else "未命名"),
-        "date": req.date,
-        "platform": req.platform,
-        "time": req.time,
-        "status": st,
-        "note": req.note,
-        "kind": kind,
-        "url": req.url,
-        "source": req.source if req.source in {"manual", "publish-page", "chat", "scheduler"} else "manual",
-        "event_type": req.event_type,
-        "end_date": req.end_date,
-    }
-    items.append(item)
-    _write_schedule(items)
+    with _schedule_lock():
+        items = _read_schedule()
+        kind = req.kind if req.kind in SCHEDULE_KINDS else "content"
+        st = req.status if req.status in SCHEDULE_STATUSES else "idea"
+        item = {
+            "id": uuid.uuid4().hex[:12],
+            "title": req.title.strip() or ("未命名活动" if kind == "event" else "未命名"),
+            "date": req.date,
+            "platform": req.platform,
+            "time": req.time,
+            "status": st,
+            "note": req.note,
+            "kind": kind,
+            "url": req.url,
+            "source": req.source if req.source in {"manual", "publish-page", "chat", "scheduler"} else "manual",
+            "event_type": req.event_type,
+            "end_date": req.end_date,
+        }
+        items.append(item)
+        _write_schedule(items)
     return item
 
 
 @app.put("/api/schedule/{sid}")
 async def api_schedule_update(sid: str, req: ScheduleItem):
-    items = _read_schedule()
-    for it in items:
-        if it.get("id") == sid:
-            kind = req.kind if req.kind in SCHEDULE_KINDS else it.get("kind", "content")
-            it.update({
-                "title": req.title.strip() or it.get("title", "未命名"),
-                "date": req.date,
-                "platform": req.platform,
-                "time": req.time,
-                "status": req.status if req.status in SCHEDULE_STATUSES else it.get("status", "idea"),
-                "note": req.note,
-                "kind": kind,
-                "url": req.url,
-                "event_type": req.event_type,
-                "end_date": req.end_date,
-            })
-            _write_schedule(items)
-            return it
+    with _schedule_lock():
+        items = _read_schedule()
+        for it in items:
+            if it.get("id") == sid:
+                kind = req.kind if req.kind in SCHEDULE_KINDS else it.get("kind", "content")
+                it.update({
+                    "title": req.title.strip() or it.get("title", "未命名"),
+                    "date": req.date,
+                    "platform": req.platform,
+                    "time": req.time,
+                    "status": req.status if req.status in SCHEDULE_STATUSES else it.get("status", "idea"),
+                    "note": req.note,
+                    "kind": kind,
+                    "url": req.url,
+                    "event_type": req.event_type,
+                    "end_date": req.end_date,
+                })
+                _write_schedule(items)
+                return it
     raise HTTPException(404, "排期不存在")
 
 
 @app.delete("/api/schedule/{sid}")
 async def api_schedule_delete(sid: str):
-    items = _read_schedule()
-    new = [it for it in items if it.get("id") != sid]
-    if len(new) == len(items):
-        raise HTTPException(404, "排期不存在")
-    _write_schedule(new)
+    with _schedule_lock():
+        items = _read_schedule()
+        new = [it for it in items if it.get("id") != sid]
+        if len(new) == len(items):
+            raise HTTPException(404, "排期不存在")
+        _write_schedule(new)
     return {"ok": True, "deleted": sid}
 
 
@@ -6437,8 +8663,10 @@ async def api_schedule_context(days: int = 14):
     cmd = [sys.executable, str(SHARED_SCRIPTS / "calendar_ops.py"),
            "--data", str(SCHEDULE_FILE), "context", "--days", str(max(1, min(days, 90)))]
     try:
-        proc = subprocess.run(cmd, cwd=str(PROJECT_ROOT), env=_proxy_env(),
-                              capture_output=True, text=True, timeout=20)
+        # 冷启动要起一个 Python 子进程（最长 20s）：丢线程池，避免卡住事件循环
+        proc = await asyncio.to_thread(
+            subprocess.run, cmd, cwd=str(PROJECT_ROOT), env=_proxy_env(),
+            capture_output=True, text=True, timeout=20)
         return json.loads(proc.stdout) if proc.returncode == 0 and proc.stdout.strip() else {}
     except Exception:
         return {}
@@ -6501,9 +8729,24 @@ class IdeaItem(BaseModel):
     title: str
     note: str = ""
     source: str = ""
+    source_url: str | None = Field(default=None, max_length=8192)
     status: str = "pending"
     url: str = ""
     stats: dict = {}
+
+    @field_validator("source_url", mode="before")
+    @classmethod
+    def validate_source_url(cls, value):
+        # Reject invalid Unicode before Pydantic's error body echoes the input.
+        return _idea_source_url(value)
+
+
+def _idea_source_url(value: str | None) -> str:
+    from easel.trends.protocol import CollectorError, web_url
+    try:
+        return web_url(value, optional=True)
+    except CollectorError:
+        raise HTTPException(400, "来源链接必须是合法的 HTTP(S) 地址，且不能包含用户名或密码") from None
 
 
 @app.get("/api/ideas")
@@ -6513,6 +8756,7 @@ async def api_ideas_list():
 
 @app.post("/api/ideas")
 async def api_ideas_create(req: IdeaItem):
+    source_url = _idea_source_url(req.source_url)
     items = _read_ideas()
     st = req.status if req.status in IDEA_STATUSES else "pending"
     item = {
@@ -6520,6 +8764,7 @@ async def api_ideas_create(req: IdeaItem):
         "title": req.title.strip() or "未命名选题",
         "note": req.note,
         "source": req.source,
+        "source_url": source_url,
         "status": st,
         "created": int(time.time()),
         "url": (req.url or "").strip(),
@@ -6531,18 +8776,14 @@ async def api_ideas_create(req: IdeaItem):
 
 
 @app.put("/api/ideas/{iid}")
-async def api_ideas_update(iid: str, req: IdeaItem, request: Request):
-    # url/stats 未随请求下发时保留原值（旧前端只发 title/note/source/status，编辑备注不应抹掉链接与数据）
-    sent: set = set()
-    try:
-        body = await request.json()
-        if isinstance(body, dict):
-            sent = set(body)
-    except Exception:
-        sent = set()
+async def api_ideas_update(iid: str, req: IdeaItem):
+    source_url = _idea_source_url(req.source_url) if "source_url" in req.model_fields_set else None
+    sent = req.model_fields_set
     items = _read_ideas()
     for it in items:
         if it.get("id") == iid:
+            if source_url is not None:
+                it["source_url"] = source_url
             it.update({
                 "title": req.title.strip() or it.get("title", "未命名选题"),
                 "note": req.note,
@@ -6566,6 +8807,545 @@ async def api_ideas_delete(iid: str):
         raise HTTPException(404, "选题不存在")
     _write_ideas(new)
     return {"ok": True, "deleted": iid}
+
+
+# ---- 抖音官方 CLI（douyin-open-cli）登录态与扫码 ----
+_DOUYIN_CLI_QR_PATH: Path | None = None
+
+
+def _find_douyin_cli() -> str:
+    found = shutil.which("douyin-open-cli")
+    if found:
+        return found
+    cand = Path.home() / "AppData" / "Local" / "douyin-open-cli" / "bin" / "douyin-open-cli.exe"
+    return str(cand) if cand.is_file() else ""
+
+
+def _run_douyin_cli_sync(args: list[str], timeout: float = 15.0) -> dict:
+    cli = _find_douyin_cli()
+    if not cli:
+        return {"ok": False, "installed": False, "error": "本机未安装 douyin-open-cli"}
+    env = os.environ.copy()
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    try:
+        proc = subprocess.run(
+            [cli, *args], capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=timeout, env=env,
+        )
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "installed": True, "error": "douyin-open-cli 响应超时"}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "installed": True, "error": _scrub_secrets(str(exc))[:160]}
+    raw = (proc.stdout or "").strip() or (proc.stderr or "").strip()
+    try:
+        payload = json.loads(raw) if raw else {}
+    except Exception:
+        return {"ok": False, "installed": True, "error": _scrub_secrets(raw)[:160] or f"退出码 {proc.returncode}"}
+    if isinstance(payload, dict):
+        payload.setdefault("installed", True)
+        return payload
+    return {"ok": False, "installed": True, "error": "返回格式异常"}
+
+
+@app.get("/api/douyin-cli/status")
+async def api_douyin_cli_status():
+    res = await asyncio.to_thread(_run_douyin_cli_sync, ["auth", "status"], 10.0)
+    if not res.get("installed"):
+        return {"installed": False, "logged_in": False, "error": res.get("error")}
+    data = res.get("data") if isinstance(res.get("data"), dict) else {}
+    err = res.get("error") if isinstance(res.get("error"), dict) else {}
+    return {
+        "installed": True,
+        "logged_in": bool(res.get("ok") and data.get("logged_in")),
+        "credential_status": data.get("credential_status") or "",
+        "expires_at": data.get("expires_at") or "",
+        "reauthorization_required": bool(data.get("reauthorization_required")),
+        "error": err.get("message") or (res.get("error") if isinstance(res.get("error"), str) else ""),
+    }
+
+
+@app.post("/api/douyin-cli/login/begin")
+async def api_douyin_cli_login_begin():
+    global _DOUYIN_CLI_QR_PATH
+    res = await asyncio.to_thread(_run_douyin_cli_sync, ["auth", "login", "--begin"], 25.0)
+    if not res.get("installed"):
+        raise HTTPException(404, "本机未安装 douyin-open-cli")
+    data = res.get("data") if isinstance(res.get("data"), dict) else {}
+    status = str(data.get("status") or "")
+    if status == "success" or (res.get("ok") and data.get("logged_in")):
+        _DOUYIN_CLI_QR_PATH = None
+        return {"ok": True, "status": "success", "logged_in": True}
+    qr_raw = str(data.get("qr_image_path") or "").strip()
+    has_qr = False
+    if qr_raw:
+        qr_path = Path(qr_raw)
+        if qr_path.is_file() and qr_path.suffix.lower() == ".png":
+            _DOUYIN_CLI_QR_PATH = qr_path
+            has_qr = True
+    err = res.get("error") if isinstance(res.get("error"), dict) else {}
+    if not res.get("ok") and not has_qr and status != "pending":
+        return {
+            "ok": False,
+            "status": status or "error",
+            "logged_in": False,
+            "error": err.get("message") or (res.get("error") if isinstance(res.get("error"), str) else "发起登录失败"),
+        }
+    return {
+        "ok": True,
+        "status": status or "pending",
+        "logged_in": False,
+        "has_qr": has_qr,
+        "qr_url": f"/api/douyin-cli/qr?t={int(time.time() * 1000)}" if has_qr else "",
+        "expires_at": data.get("expires_at") or "",
+        "verification_url": data.get("verification_url") or "",
+        "retry_after_seconds": data.get("retry_after_seconds") or 2,
+    }
+
+
+@app.get("/api/douyin-cli/qr")
+async def api_douyin_cli_qr():
+    if not _DOUYIN_CLI_QR_PATH or not _DOUYIN_CLI_QR_PATH.is_file():
+        raise HTTPException(404, "暂无有效登录二维码，请先发起扫码")
+    return FileResponse(_DOUYIN_CLI_QR_PATH, media_type="image/png", headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/douyin-cli/login/complete")
+async def api_douyin_cli_login_complete():
+    global _DOUYIN_CLI_QR_PATH
+    res = await asyncio.to_thread(_run_douyin_cli_sync, ["auth", "login", "--complete"], 15.0)
+    if not res.get("installed"):
+        raise HTTPException(404, "本机未安装 douyin-open-cli")
+    data = res.get("data") if isinstance(res.get("data"), dict) else {}
+    status = str(data.get("status") or "")
+    logged_in = bool(res.get("ok") and (status == "success" or data.get("logged_in")))
+    if logged_in:
+        _DOUYIN_CLI_QR_PATH = None
+    err = res.get("error") if isinstance(res.get("error"), dict) else {}
+    return {
+        "ok": logged_in,
+        "status": status or ("success" if logged_in else "pending"),
+        "logged_in": logged_in,
+        "error": "" if logged_in else (err.get("message") or (res.get("error") if isinstance(res.get("error"), str) else "")),
+    }
+
+
+# ---- 选题链接 → 文案 ----
+# 选题库点「做内容」与对话「爆款拆解」先走这里：抖音优先走官方 CLI 免费拿口播，
+# 缺失时 TikHub 补数据/热评或用本地 faster-whisper 转写，需要看原片时留存视频给多模态模型。
+class LinkReadRequest(BaseModel):
+    url: str
+    asr: bool = True       # false = 只取标题/简介/正文，不跑语音转写（快）
+    refresh: bool = False  # true = 忽略 outputs/_linkcache 里的缓存
+    comments: int = 0      # >0 时顺带抓高赞评论（最多 30 条）
+    model: str | None = None
+    with_stats: bool = True
+    prefer_cli: bool = True
+    keep_video: bool = False
+    session_id: str | None = None
+
+
+def _extract_link_url(raw: str) -> str:
+    m = re.search(r"https?://[^\s<>\"']+", str(raw or ""))
+    return m.group(0).rstrip("，。！？；：、,.!?;:)]}）】》") if m else ""
+
+
+_FAKE_IP_NETS = (
+    ipaddress.ip_network("198.18.0.0/15"),
+    ipaddress.ip_network("2001:2::/48"),
+)
+
+
+def _link_host_allowed(host: str) -> bool:
+    """只放行公网主机：这个接口会真的去访问 URL，不能让它变成内网探针。"""
+    if not host:
+        return False
+    low = host.lower().rstrip(".")
+    if (
+        low in ("localhost", "127.0.0.1", "::1")
+        or low.endswith((".local", ".internal", ".lan", ".home.arpa"))
+    ):
+        return False
+    try:
+        ipaddress.ip_address(low.strip("[]"))
+        is_literal = True
+    except ValueError:
+        is_literal = False
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except socket.gaierror:
+        return False
+    for info in infos:
+        try:
+            ip = ipaddress.ip_address(info[4][0])
+        except ValueError:
+            return False
+        # 本机 Clash Verge Fake-IP 会把公网域名解析成 198.18.0.0/15 或 2001:2::/48，
+        # 它们被 ipaddress 标记为 is_private；仅对真实域名放行，字面 IP 仍拦截。
+        if not is_literal and "." in low and any(ip in net for net in _FAKE_IP_NETS):
+            continue
+        if (
+            ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_reserved
+            or ip.is_multicast
+            or ip.is_unspecified
+        ):
+            return False
+    return True
+
+
+@app.post("/api/link/read")
+async def api_link_read(req: LinkReadRequest):
+    url = _extract_link_url(req.url)
+    if not re.match(r"^https?://", url, re.I):
+        raise HTTPException(400, "只支持 http(s) 链接")
+    host = urllib.parse.urlsplit(url).hostname or ""
+    if not _link_host_allowed(host):
+        raise HTTPException(400, "只允许公网 http(s) 链接")
+    cmd = [sys.executable, str(SHARED_SCRIPTS / "link_reader.py"), "read", "--url", url, "--json"]
+    if not req.asr:
+        cmd.append("--no-asr")
+    if req.refresh:
+        cmd.append("--refresh")
+    if req.comments and req.comments > 0:
+        cmd.extend(["--comments", str(min(int(req.comments), 30))])
+    if not req.with_stats:
+        cmd.append("--no-stats")
+    if not req.prefer_cli:
+        cmd.append("--no-cli")
+    if req.model and req.model.strip() in {"tiny", "base", "small", "medium", "large-v3"}:
+        cmd.extend(["--model", req.model.strip()])
+
+    video_rel = ""
+    video_scope = ""
+    video_target: Path | None = None
+    if req.keep_video:
+        if not (req.session_id and req.session_id.strip()):
+            raise HTTPException(400, "留存原片给模型观看需要有效的会话标识")
+        video_scope = _attachment_scope(req.session_id)
+        uid = uuid.uuid4().hex[:8]
+        video_rel = f"_inbox/{video_scope}/{uid}/breakdown-video.mp4"
+        video_target = _safe_output_target(video_rel, must_exist=False)
+        cmd.extend(["--save-video", str(video_target)])
+
+    try:
+        # 抖音要下载 + faster-whisper 转写，单条视频通常十几秒到两分钟：丢线程池别卡事件循环
+        proc = await asyncio.to_thread(
+            subprocess.run, cmd, cwd=str(PROJECT_ROOT), env=_proxy_env(),
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "url": url, "error": "读取超时（10 分钟）"}
+    raw = (proc.stdout or "").strip()
+    try:
+        data = json.loads(raw) if raw else None
+    except Exception:
+        data = None
+    if not isinstance(data, dict):
+        tail = " / ".join((proc.stderr or "").strip().splitlines()[-3:])
+        return {"ok": False, "url": url, "error": _scrub_secrets(tail)[-300:] or "读取脚本没有输出"}
+
+    data.pop("video_file", None)
+    data.pop("video_bytes", None)
+    if req.keep_video and video_target is not None and video_target.is_file() and video_target.stat().st_size > 1024:
+        raw_title = re.sub(r'[\\/:*?"<>|\r\n]+', " ", str(data.get("title") or "")).strip()
+        short_title = raw_title[:32].strip()
+        friendly = f"{short_title}.mp4" if short_title else "breakdown-video.mp4"
+        data["video_attachment"] = {
+            "id": _attachment_id(video_scope, video_rel),
+            "name": friendly,
+            "path": video_rel,
+            "size": video_target.stat().st_size,
+            "mime": "video/mp4",
+        }
+    return data
+
+
+# ---- 多模型赛马（工作台固定入口 · 可自选模型 + 并发比稿 + 一键采纳）----
+ARENA_CONFIG_FILE = OUTPUTS_DIR / "_arena_config.json"
+ARENA_SCRIPT = PROJECT_ROOT / "skills" / "builtin" / "baicatcha" / "scripts" / "arena.py"
+VIRAL_SCRIPT = PROJECT_ROOT / "skills" / "builtin" / "baicatcha" / "scripts" / "viral_pipeline.py"
+ARENA_DEFAULT_MODELS = [
+    "qwenwork/glm-5.4",
+    "dumate/doubao-seed-2-0-pro",
+    "qwenwork/qwen4-max",
+    "auto/deepseek-v4.1-flash",
+    "agy/gemini-4-neon-medium",
+]
+ARENA_AGY_PRESETS = [
+    {"id": "agy/gemini-4-neon-medium", "name": "Gemini 4 Neon (Medium)", "group": "AGY 底座"},
+    {"id": "agy/gemini-4-neon-high", "name": "Gemini 4 Neon (High)", "group": "AGY 底座"},
+    {"id": "agy/gemini-4-neon-low", "name": "Gemini 4 Neon (Low)", "group": "AGY 底座"},
+    {"id": "agy/claude-sonnet-5-5-medium", "name": "Claude Sonnet 5.5 (Medium)", "group": "AGY 底座"},
+    {"id": "agy/claude-opus-5-5-medium", "name": "Claude Opus 5.5 (Medium)", "group": "AGY 底座"},
+]
+_ARENA_JOBS: dict[str, dict] = {}
+
+
+def _read_arena_models() -> list[str]:
+    if ARENA_CONFIG_FILE.is_file():
+        try:
+            d = json.loads(ARENA_CONFIG_FILE.read_text(encoding="utf-8-sig"))
+            ms = [str(x).strip() for x in (d.get("models") or []) if str(x).strip()]
+            if ms:
+                return ms
+        except Exception:
+            pass
+    return list(ARENA_DEFAULT_MODELS)
+
+
+def _write_arena_models(models: list[str]) -> list[str]:
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for m in models:
+        s = str(m).strip()
+        if s and s not in seen:
+            seen.add(s)
+            cleaned.append(s)
+    if not cleaned:
+        raise HTTPException(400, "至少保留 1 个参赛模型")
+    OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = ARENA_CONFIG_FILE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps({"models": cleaned, "updated_at": int(time.time())}, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(ARENA_CONFIG_FILE)
+    return cleaned
+
+
+class ArenaConfigReq(BaseModel):
+    models: list[str]
+
+
+class ArenaRunReq(BaseModel):
+    text: str
+    models: list[str] = []
+    source_url: str = ""
+
+
+class ArenaPickReq(BaseModel):
+    dir_name: str
+    index: int
+    platform: str = "douyin"
+    skip_structure_gate: bool = False
+
+
+@app.get("/api/arena/config")
+async def api_arena_config_get():
+    selected = _read_arena_models()
+    magpie_models, err = _fetch_magpie_models(force=False)
+    available: list[dict] = list(ARENA_AGY_PRESETS)
+    seen = {x["id"] for x in available}
+    for m in magpie_models:
+        mid = str(m.get("id", "")).strip()
+        if not mid or mid in seen:
+            continue
+        seen.add(mid)
+        grp = mid.split("/", 1)[0] if "/" in mid else "Magpie"
+        available.append({"id": mid, "name": m.get("name") or mid, "group": f"Magpie · {grp}"})
+    # 若已保存的模型里有自定义 ID，也补回可选列表避免丢失
+    for mid in selected:
+        if mid not in seen:
+            seen.add(mid)
+            available.append({"id": mid, "name": mid, "group": "自定义"})
+    return {
+        "selected": selected,
+        "available": available,
+        "magpie_error": err,
+    }
+
+
+@app.put("/api/arena/config")
+async def api_arena_config_put(req: ArenaConfigReq):
+    saved = _write_arena_models(req.models)
+    return {"ok": True, "selected": saved}
+
+
+@app.get("/api/arena/history")
+async def api_arena_history():
+    rows: list[dict] = []
+    if OUTPUTS_DIR.is_dir():
+        dirs = sorted(
+            (p for p in OUTPUTS_DIR.glob("viral-*") if (p / "arena").is_dir()),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )[:15]
+        for d in dirs:
+            src_p = d / "source.txt"
+            snippet = ""
+            if src_p.is_file():
+                snippet = src_p.read_text(encoding="utf-8-sig", errors="ignore").strip().replace("\n", " ")[:70]
+            cands = list((d / "arena").glob("cand_*.json"))
+            job = _ARENA_JOBS.get(d.name)
+            rows.append({
+                "dir_name": d.name,
+                "snippet": snippet or d.name,
+                "count": len(cands),
+                "running": bool(job and job.get("running")),
+                "mtime": int(d.stat().st_mtime),
+            })
+    return {"items": rows}
+
+
+@app.post("/api/arena/run")
+async def api_arena_run(req: ArenaRunReq):
+    text = (req.text or "").strip()
+    if not text:
+        raise HTTPException(400, "请先粘贴素材文本或链接")
+    models = [str(m).strip() for m in req.models if str(m).strip()] if req.models else _read_arena_models()
+    if not models:
+        raise HTTPException(400, "请至少勾选 1 个模型")
+
+    # 1) 调用 viral_pipeline.py ingest 创建新目录
+    tmp_in = OUTPUTS_DIR / "_scratch" / f"arena_in_{uuid.uuid4().hex[:8]}.txt"
+    tmp_in.parent.mkdir(parents=True, exist_ok=True)
+    tmp_in.write_text(text, encoding="utf-8")
+    try:
+        ing = await asyncio.to_thread(
+            subprocess.run,
+            [sys.executable, str(VIRAL_SCRIPT), "ingest", "--input-file", str(tmp_in)],
+            cwd=str(PROJECT_ROOT), env=_proxy_env(),
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
+        )
+    finally:
+        try:
+            tmp_in.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    if ing.returncode != 0:
+        err = (ing.stderr or ing.stdout or "ingest 失败").strip()[-300:]
+        raise HTTPException(500, f"素材归一化失败：{err}")
+
+    out_lines = [l.strip() for l in (ing.stdout or "").splitlines() if l.strip()]
+    out_dir = Path(out_lines[-1])
+    if not out_dir.is_dir():
+        raise HTTPException(500, f"未找到生成的产物目录：{out_dir}")
+
+    dir_name = out_dir.name
+    arena_dir = out_dir / "arena"
+    arena_dir.mkdir(parents=True, exist_ok=True)
+    src_url = (req.source_url or "").strip()
+    if not src_url:
+        m_url = re.search(r"https?://[^\s\u4e00-\u9fff\"'<>]+", text)
+        if m_url:
+            src_url = m_url.group(0)
+    (arena_dir / "meta.json").write_text(
+        json.dumps({"models": models, "source_url": src_url, "started_at": int(time.time())}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+    job = {"dir_name": dir_name, "models": models, "running": True, "error": "", "started_at": time.time()}
+    _ARENA_JOBS[dir_name] = job
+
+    def _bg():
+        try:
+            r = subprocess.run(
+                [sys.executable, "-u", str(ARENA_SCRIPT), "run", "--dir", str(out_dir), "--models", ",".join(models)],
+                cwd=str(PROJECT_ROOT), env=_proxy_env(),
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600,
+            )
+            if r.returncode != 0:
+                job["error"] = (r.stderr or r.stdout or f"exit={r.returncode}").strip()[-400:]
+        except Exception as e:
+            job["error"] = str(e)[:400]
+        finally:
+            job["running"] = False
+
+    threading.Thread(target=_bg, daemon=True).start()
+    return {"ok": True, "dir_name": dir_name, "models": models}
+
+
+@app.get("/api/arena/status/{dir_name}")
+async def api_arena_status(dir_name: str):
+    if not re.match(r"^[A-Za-z0-9._-]+$", dir_name):
+        raise HTTPException(400, "非法目录名")
+    out_dir = OUTPUTS_DIR / dir_name
+    arena_dir = out_dir / "arena"
+    if not arena_dir.is_dir():
+        raise HTTPException(404, "未找到该赛马记录")
+
+    job = _ARENA_JOBS.get(dir_name)
+    models: list[str] = []
+    source_url = ""
+    meta_p = arena_dir / "meta.json"
+    if meta_p.is_file():
+        try:
+            meta_obj = json.loads(meta_p.read_text(encoding="utf-8-sig"))
+            models = list(meta_obj.get("models") or [])
+            source_url = str(meta_obj.get("source_url") or "").strip()
+        except Exception:
+            pass
+    if not models and job:
+        models = list(job.get("models") or [])
+
+    cands: list[dict] = []
+    for p in sorted(arena_dir.glob("cand_*.json")):
+        try:
+            cands.append(json.loads(p.read_text(encoding="utf-8-sig")))
+        except Exception:
+            pass
+    cands.sort(key=lambda x: int(x.get("index", 0)))
+
+    src_text = ""
+    if (out_dir / "source.txt").is_file():
+        src_text = (out_dir / "source.txt").read_text(encoding="utf-8-sig", errors="ignore").strip()
+
+    # 若 meta.json 没记原链接，尝试从正文 URL 或选题库 _ideas.json 自动反查匹配
+    if not source_url and src_text:
+        m_url = re.search(r"https?://[^\s\u4e00-\u9fff\"'<>]+", src_text)
+        if m_url:
+            source_url = m_url.group(0)
+        else:
+            head = re.sub(r"\s+", "", src_text)[:24]
+            if len(head) >= 10:
+                for it in _read_ideas():
+                    t_norm = re.sub(r"\s+", "", str(it.get("title") or ""))
+                    if head in t_norm:
+                        u = str(it.get("url") or "").strip()
+                        if not u:
+                            mn = re.search(r"https?://[^\s\u4e00-\u9fff\"'<>]+", str(it.get("note") or ""))
+                            if mn:
+                                u = mn.group(0)
+                        if u:
+                            source_url = u
+                            break
+
+    return {
+        "dir_name": dir_name,
+        "running": bool(job and job.get("running")),
+        "error": (job or {}).get("error", ""),
+        "models": models,
+        "source": src_text,
+        "source_url": source_url,
+        "candidates": cands,
+    }
+
+
+@app.post("/api/arena/pick")
+async def api_arena_pick(req: ArenaPickReq):
+    if not re.match(r"^[A-Za-z0-9._-]+$", req.dir_name):
+        raise HTTPException(400, "非法目录名")
+    out_dir = OUTPUTS_DIR / req.dir_name
+    if not (out_dir / "arena").is_dir():
+        raise HTTPException(404, "未找到该赛马记录")
+    cmd = [
+        sys.executable, str(ARENA_SCRIPT), "pick",
+        "--dir", str(out_dir), "--index", str(req.index),
+        "--platform", req.platform if req.platform in ("douyin", "xiaohongshu") else "douyin",
+    ]
+    if req.skip_structure_gate:
+        cmd.append("--skip-structure-gate")
+    r = await asyncio.to_thread(
+        subprocess.run, cmd, cwd=str(PROJECT_ROOT), env=_proxy_env(),
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
+    )
+    output = ((r.stdout or "") + "\n" + (r.stderr or "")).strip()
+    return {
+        "ok": r.returncode == 0,
+        "returncode": r.returncode,
+        "dir_name": req.dir_name,
+        "output": output[-1200:],
+    }
 
 
 if __name__ == "__main__":

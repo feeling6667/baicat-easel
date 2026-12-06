@@ -130,6 +130,12 @@ def test_openai_slot_still_unchanged(sandbox):
 def _capture_probes(monkeypatch):
     """拦住真实网络请求，记录每次探测的 (url, headers)。"""
     seen: list[tuple[str, dict]] = []
+    original_resolve = web.socket.getaddrinfo
+    def resolve(host, *args, **kwargs):
+        if host in {"api.anthropic.com", "api.openai.com"}:
+            return [(web.socket.AF_INET, web.socket.SOCK_STREAM, 6, "", ("8.8.8.8", 443))]
+        return original_resolve(host, *args, **kwargs)
+    monkeypatch.setattr(web.socket, "getaddrinfo", resolve)
 
     class _Resp:
         status = 200

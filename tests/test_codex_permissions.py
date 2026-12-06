@@ -55,7 +55,12 @@ def test_file_permissions_respect_workspace_sandbox_and_resolved_paths(tmp_path)
     workspace.mkdir()
     outside = tmp_path / "outside"
     outside.mkdir()
-    (workspace / "escape").symlink_to(outside, target_is_directory=True)
+    try:
+        (workspace / "escape").symlink_to(outside, target_is_directory=True)
+    except OSError as error:
+        if getattr(error, "winerror", None) == 1314:
+            pytest.skip("Windows symlink privilege unavailable")
+        raise
     request = RunRequest("", workspace, {}, codex_auto_approve=True)
     assert can_auto_approve(FILE_CHANGE, {"grantRoot": str(workspace / "outputs")}, request)
     for root in (str(outside), "../outside", "escape", "", None):

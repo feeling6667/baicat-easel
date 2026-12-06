@@ -233,7 +233,10 @@ def test_switching_modes_requires_new_session(sandbox, monkeypatch):
     assert sandbox.post("/api/chat", json={"message": "test", "sessionId": "api-session"}).status_code == 200
     assert sandbox.post("/api/settings/chat/transport", json={"transport": "wrong"}).status_code == 400
     assert sandbox.post("/api/settings/chat/transport", json={"transport": "openclaw"}).status_code == 200
-    assert sandbox.post("/api/chat/stream", json={"message": "test", "sessionId": "api-session"}).status_code == 409
+    # 2026-11-08 起换引擎不再 409：这段对话带着之前的记录改绑到新引擎，用户不用新建窗口
+    monkeypatch.setattr(web, "run_agent_sync", lambda *args, **kwargs: "OK")
+    assert sandbox.post("/api/chat/stream", json={"message": "test", "sessionId": "api-session"}).status_code == 200
+    assert store.binding(web.SESSIONS_DIR, "api-session")["runtime"] == "openclaw"
     assert sandbox.post("/api/settings/chat/transport", json={"transport": "api"}).status_code == 200
     web.SESSIONS_DIR.mkdir(exist_ok=True)
     web._transport_pin_file("gateway-session").write_text("http")

@@ -4,6 +4,11 @@
 #  Starts gateway (18789) + web workbench (7860), then opens browser.
 #  Log: C:\Users\Administrator\.easel-tools\easel-start.log
 #
+#  【2026-10-30 补丁】先问底座再决定要不要 gateway。
+#  本机跑 acp（反重力/AGY）时 `easel gateway start` 会直接退出，18789 永不监听，
+#  旧版会白等 90 秒并弹窗误报「对话会报连不上网关」。现在 check_raw_stream.py
+#  返回 SKIP,RT=<底座> 就整段跳过 gateway 启动、等待与原始流自检。
+#
 #  【2026-10-14 升级】与 start-easel.cmd 对齐。
 #  原先这个脚本只在「端口没在监听」时才启动 —— 于是当后台正跑着
 #  **旧代码**时它什么都不做，用户打开浏览器看到的还是旧界面，
@@ -35,7 +40,9 @@ try {
   $FFmpegDir = 'C:\Users\Administrator\.easel-tools\ffmpeg\bin'
   $EaselExe  = Join-Path $EaselDir '.venv\Scripts\easel.exe'
   $PyExe     = Join-Path $EaselDir '.venv\Scripts\python.exe'
-  $Url       = 'http://127.0.0.1:7860'
+  # 用 localhost 而不是 127.0.0.1：浏览器把两者当成不同网站，各存一份本地记录。
+  # 这台机器的历史记录存在 localhost 名下，统一用它，免得两个地址两套数据。
+  $Url       = 'http://localhost:7860'
   $GwPort    = 18789
   $WebPort   = 7860
 
@@ -112,30 +119,47 @@ try {
     }
   }
 
-  # ---------- 1) 网关 ----------
-  $gwUp = Test-Listening $GwPort
-  Log "pre-check: gateway=$gwUp web=$(Test-Listening $WebPort)"
+  # ---------- 1) 先问底座：只有 OpenClaw 需要 gateway ----------
+  # 【本机补丁 2026-10-30】原先无条件起 gateway 并等 90 秒。可本机跑的是 acp
+  # （反重力/AGY），`easel gateway start` 会直接打印「无需 OpenClaw gateway」后退出，
+  # 端口永远不监听 → 白等 90 秒 + 弹窗误报「对话会报连不上网关」，实际对话完全正常。
+  # 现在先让自检脚本报出底座，非 openclaw 就整段跳过。
+  $rawChk = Invoke-CheckScript 'check_raw_stream.py'
+  $needsGateway = -not ($rawChk -like 'SKIP*')
 
-  if (-not $gwUp) {
-    Log 'starting gateway ...'
-    Start-Process -FilePath $EaselExe -ArgumentList 'gateway','start' `
-      -WorkingDirectory $EaselDir -WindowStyle Hidden -ErrorAction Continue
-    Log 'gateway launch issued'
-    # 等它就绪（最多 90 秒）；就绪后再做自检，避免误报 NOGATEWAY
-    $gwDeadline = (Get-Date).AddSeconds(90)
-    while ((Get-Date) -lt $gwDeadline) {
-      if (Test-Listening $GwPort) { break }
-      Start-Sleep -Seconds 3
+  if ($needsGateway) {
+    # ---------- 1) 网关 ----------
+    $gwUp = Test-Listening $GwPort
+    Log "pre-check: gateway=$gwUp web=$(Test-Listening $WebPort)"
+
+    if (-not $gwUp) {
+      Log 'starting gateway ...'
+      Start-Process -FilePath $EaselExe -ArgumentList 'gateway','start' `
+        -WorkingDirectory $EaselDir -WindowStyle Hidden -ErrorAction Continue
+      Log 'gateway launch issued'
+      # 等它就绪（最多 90 秒）；就绪后再做自检，避免误报 NOGATEWAY
+      $gwDeadline = (Get-Date).AddSeconds(90)
+      while ((Get-Date) -lt $gwDeadline) {
+        if (Test-Listening $GwPort) { break }
+        Start-Sleep -Seconds 3
+      }
+      Log ("gateway ready = " + (Test-Listening $GwPort))
+    } else {
+      Log 'gateway already listening'
     }
-    Log ("gateway ready = " + (Test-Listening $GwPort))
+    # 起完再自检一次：原始流文件只有 gateway 起来后才会被创建
+    $rawChk = Invoke-CheckScript 'check_raw_stream.py'
   } else {
-    Log 'gateway already listening'
+    Log ("runtime check: '" + $rawChk + "' -> 不需要 gateway，跳过启动与 90 秒等待")
+    Log ("pre-check: web=" + (Test-Listening $WebPort))
   }
 
   # ---------- 2) 自检：原始流 + 默认模型 ----------
-  $rawChk = Invoke-CheckScript 'check_raw_stream.py'
   Log ("raw-check: '" + $rawChk + "'")
-  if ($rawChk -eq '') {
+  if ($rawChk -like 'SKIP*') {
+    Log '非 OpenClaw 底座：不经过 gateway，「原始流 / 默认模型」两项不适用，跳过'
+  }
+  elseif ($rawChk -eq '') {
     Note '自检脚本没输出，无法核对「原始流 / 默认模型」'
   }
   elseif ($rawChk -like 'NOGATEWAY*') {
@@ -196,7 +220,7 @@ try {
   if (-not (Test-Listening $WebPort)) { Note '网页 4 分钟内没起来，请查看日志' }
 
   Log 'opening browser'
-  # 关键修复：Chrome 里若已经开着 http://127.0.0.1:7860 的旧标签，
+  # 关键修复：Chrome 里若已经开着同一个地址的旧标签，
   # 直接打开同一个地址，浏览器只会「切过去」而**不会重新加载** ——
   # 用户看到的还是旧界面，感觉像"点了没反应"。加一个时间戳参数后
   # 就是全新地址，浏览器必定新开标签并加载最新页面。
@@ -228,7 +252,7 @@ try {
       Log ('default browser launch failed: ' + $_.Exception.Message)
     }
   }
-  if (-not $opened) { Note '没能自动打开浏览器，请手动访问 http://127.0.0.1:7860' }
+  if (-not $opened) { Note ('没能自动打开浏览器，请手动访问 ' + $Url) }
   Log '=== script finished ==='
 }
 catch {

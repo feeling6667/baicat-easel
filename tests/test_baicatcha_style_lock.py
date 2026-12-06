@@ -328,6 +328,7 @@ def test_storyboard_carries_characters_and_cast(tmp_path):
     cjk = ["一", "二", "三"]
     storyboard = {
         "topic": "测试",
+        "structure_tag": "V3",
         "analysis": {"hook": "h", "conflict": "c", "density": "d", "golden": "g", "cta": "x"},
         "rewrite": {"hook": "h", "buildup": "b", "expand": "e", "golden": "g", "cta": "x"},
         "characters": CHARACTERS,
@@ -366,6 +367,7 @@ def test_no_page_or_length_limits(tmp_path):
     long_line = "最早那张是我上大学那年冬天最冷的一个晚上他站在站台等了我两个小时"  # 32 字
     storyboard = {
         "topic": "限制取消",
+        "structure_tag": "V3",
         "analysis": {"hook": "h", "conflict": "c", "density": "d", "golden": "g", "cta": "x"},
         "rewrite": {"hook": "h", "buildup": "b", "expand": "e", "golden": "g", "cta": "x"},
         "pages": [{"kind": "cover", "title": long_title,

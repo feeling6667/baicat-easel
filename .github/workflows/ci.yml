@@ -50,7 +50,26 @@ jobs:
       # CI 也全绿，但那部分从来没在 CI 上跑过。从根目录跑一次，两边都覆盖。
       - name: Run unit tests
         timeout-minutes: 10
-        run: python -m pytest -v -o faulthandler_timeout=90
+        run: python -m pytest -v -o faulthandler_timeout=90 --junitxml=reports/pytest.xml
+      # 故障评估报告（issue #108）：失败时更要保留证据。报告把缺失用例记为 not_run，
+      # 缺失证据永远不是 pass；报告脚本出错以非零码退出，工件仍照常上传。
+      - name: Summarize deterministic fault regression evidence
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p reports
+          report_status=0
+          python scripts/agent_fault_report.py reports/pytest.xml --revision "${{ github.sha }}" > reports/agent-fault-report.json || report_status=$?
+          # pytest 已决定测试成败；报告中的平台跳过/未运行仍保留，不让它们覆盖 pytest。
+          # 无效 XML、脚本故障等仍然使本步失败，工件上传始终执行。
+          if [ "$report_status" -gt 1 ]; then exit "$report_status"; fi
+      - name: Upload fault evaluation report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent-fault-report-${{ matrix.os }}
+          path: reports/agent-fault-report.json
+          if-no-files-found: ignore
 
   harness-portability:
     name: Agent settings (${{ matrix.os }}, Python ${{ matrix.python }})
@@ -67,8 +86,8 @@ jobs:
           python-version: ${{ matrix.python }}
       - name: Install settings test dependencies
         run: python -m pip install pytest fastapi httpx uvicorn sse-starlette python-multipart requests websocket-client cryptography
-      - name: Verify user installations and settings
-        run: python -m pytest -q tests/test_runtime_env.py tests/test_openclaw_cmd_resolution.py tests/test_openclaw_cmd_shim.py tests/test_agent_harnesses.py tests/test_pr1.py tests/test_installation.py tests/test_setup_optional_harness.py
+      - name: Verify user installations, settings and skill workspace synchronization
+        run: python -m pytest -q tests/test_runtime_env.py tests/test_openclaw_cmd_resolution.py tests/test_openclaw_cmd_shim.py tests/test_agent_harnesses.py tests/test_pr1.py tests/test_installation.py tests/test_setup_optional_harness.py tests/test_skills_sync.py tests/test_workspace_resolution.py tests/test_doctor_config_path.py
 
   # 两个安装脚本此前在 CI 里零覆盖 —— setup.ps1 把 setup.sh 的版本假设 bug 原样复刻了一
   # 遍却没人发现，根因就在这里。这个 job 全程在 ubuntu 上跑（shellcheck 与 PSScriptAnalyzer
@@ -87,12 +106,15 @@ jobs:
           done
 
       - name: ShellCheck
-        uses: ludeeus/action-shellcheck@master
-        with:
-          scandir: '.'
-          severity: warning
-          # 技能自带的 vendor 脚本不在本仓库维护范围内
-          ignore_paths: skills/builtin/video-production/vendor
+        run: |
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y shellcheck
+          fi
+          shellcheck --version
+          # 仅检查本仓库维护的脚本；Ubuntu runner 使用现有工具，避免外部 action 下载空包。
+          git ls-files -z -- '*.sh' ':!:skills/builtin/video-production/vendor/**' |
+            xargs -0 --no-run-if-empty shellcheck --severity=warning --format=gcc
 
       # PowerShell 侧：解析 + 静态分析。作者的开发机是 Linux，改 setup.ps1 没法本地验证，
       # 这里是唯一的把关点，所以 Error 级别直接判失败。
@@ -197,6 +219,12 @@ jobs:
         with:
           python-version: '3.12'
           cache: pip
+
+      # Noninteractive setup.sh reuses a venv but does not create one.
+      # Keep installation and the doctor step on the same Python environment.
+      - name: Create installation environment (Linux)
+        if: runner.os == 'Linux'
+        run: python -m venv .venv
 
       # CI 里没有真 key。doctor 的认证检查是静态的（只判「非空且非占位符」），
       # 给一个语法合法的假值即可走通整条配置链路。

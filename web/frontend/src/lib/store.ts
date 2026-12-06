@@ -1,12 +1,26 @@
-import type { UploadedFile, ChatQuestion } from './api';
+import type { UploadedFile, ChatQuestion, IdeaStats } from './api';
+
+export interface BreakdownMeta {
+  title?: string;
+  url?: string;
+  author?: string;
+  duration?: number;
+  stats?: IdeaStats;
+  transcript?: string;
+  transcriptSource?: string;
+  commentsCount?: number;
+  watchVideo?: boolean;
+}
 
 export interface ChatMessage {
   role: 'user' | 'assistant';
   content: string;
   agentContent?: string; // 仅发给 Agent 的增强消息（如附件路径），不在对话页面展示
-  attachments?: UploadedFile[]; // 结构化附件引用；仅用于请求/重试，不在消息气泡展示
+  attachments?: UploadedFile[]; // 结构化附件引用；请求/重试用，同时在用户消息上方展示缩略图/文件名
+  breakdownMeta?: BreakdownMeta; // 爆款拆解随带的视频元信息与口播预览
   thinking?: string;   // 模型思考过程（隐思考），流式结束后持久保留
   activity?: string;   // 工具/执行活动步骤（换行分隔），持久保留
+  questions?: ChatQuestion[];
 }
 
 export interface ChatSession {
@@ -114,15 +128,19 @@ export function loadSessions(): ChatSession[] {
       ...session,
       messages: Array.isArray(session.messages)
         ? session.messages.map((message) => {
-            if (message?.role !== 'user' || message.agentContent || !message.content?.includes('【附件素材】')) {
-              return message;
+            let out = message;
+            if (out?.role === 'user' && !out.agentContent && out.content?.includes('【附件素材】')) {
+              const [visible = ''] = out.content.split('【附件素材】', 1);
+              out = { ...out, content: visible.trim(), agentContent: out.content };
             }
-            const [visible = ''] = message.content.split('【附件素材】', 1);
-            return {
-              ...message,
-              content: visible.trim(),
-              agentContent: message.content,
-            };
+            // 旧版本把步骤对象直接 join 成字符串，「执行过程」落盘的是一排 [object Object]。
+            // 这些行没有信息量，读回来时清掉（其余真正的活动文案照旧保留）。
+            if (typeof out?.activity === 'string' && out.activity.includes('[object Object]')) {
+              const lines = out.activity.split('\n')
+                .filter((line) => line.trim() && line.trim() !== '[object Object]');
+              out = { ...out, activity: lines.length ? lines.join('\n') : undefined };
+            }
+            return out;
           })
         : [],
     }));
@@ -143,8 +161,120 @@ function prune(sessions: ChatSession[]): ChatSession[] {
   return pruned.slice(0, MAX_SESSIONS);
 }
 
-export function saveSessions(sessions: ChatSession[]): void {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(prune(sessions)));
+/** 只写浏览器本地（拉取后用，避免又推回去形成来回）。 */
+function writeLocal(sessions: ChatSession[]): boolean {
+  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(prune(sessions))); return true; }
+  catch {
+    if (typeof window !== 'undefined') queueMicrotask(() => window.dispatchEvent(new Event('easel-session-save-error')));
+    return false;
+  }
+}
+
+/** 按 id 合成一份：两边都有的会话，取消息多的那个（聊到一半的那份不会赢）。 */
+function mergeSessions(a: ChatSession[], b: ChatSession[]): ChatSession[] {
+  const byId = new Map<string, ChatSession>();
+  for (const s of [...a, ...b]) {
+    if (!s || typeof s !== 'object' || !s.id) continue;
+    const prev = byId.get(s.id);
+    if (!prev || (s.messages?.length ?? 0) >= (prev.messages?.length ?? 0)) byId.set(s.id, s);
+  }
+  return [...byId.values()].sort((x, y) => (y.created || 0) - (x.created || 0));
+}
+
+const SYNC_URL = '/api/sessions/sync';
+let pushTimer: ReturnType<typeof setTimeout> | null = null;
+let pushRetry = 0;
+/** 已经删掉、还没告诉后端的会话 id。见 markSessionDeleted。 */
+let pendingRemoved = new Set<string>();
+
+/**
+ * 删了一条会话，告诉后端"这个 id 是删掉的"。
+ *
+ * 后端是按 id 取并集的（为了不被空页面顶掉全部历史），所以光推一份"没有它"的
+ * 列表删不掉——盘上那份会被合回来，下一台设备一拉就复活。删除必须单独记一笔。
+ */
+export function markSessionDeleted(id: string): void {
+  if (id) pendingRemoved.add(id);
+}
+
+/**
+ * 真正发出去。失败要重试，别吞掉。
+ *
+ * 【2026-11-08 修复】这里原来带 keepalive: true —— 浏览器对 keepalive 请求体
+ * 有 64 KB 硬上限，超了直接抛错、请求根本不会发出。聊天记录一多（二十几轮就够）
+ * 整份推送就永远失败，而失败又被 catch 静默吃掉：电脑上聊得好好的，手机上只看到
+ * 最早的几句，越用越不同步。去掉 keepalive 就没这个上限。
+ */
+function doPush(payload: string): void {
+  fetch(SYNC_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: payload,
+  }).then((r) => {
+    if (!r.ok) throw new Error(`sync ${r.status}`);
+    pushRetry = 0;
+  }).catch(() => {
+    // 后端没起来 / 网抖一下：退避重试，最多 5 次。旧快照重推也安全——
+    // 后端按 id 取并集、同一条留消息多的那份，不会被旧数据顶掉。
+    if (pushRetry < 5) {
+      pushRetry += 1;
+      setTimeout(() => doPush(payload), 1500 * pushRetry);
+    }
+  });
+}
+
+/** 推一份到后端（电脑上存着），手机和电脑看到的就是同一份。防抖 600ms。 */
+export function pushSessions(sessions: ChatSession[]): void {
+  try {
+    if (pushTimer) clearTimeout(pushTimer);
+    pushTimer = setTimeout(() => {
+      pushTimer = null;
+      let payload: string;
+      const removedIds = [...pendingRemoved];
+      try {
+        payload = JSON.stringify({ sessions: prune(sessions), removedIds });
+      } catch {
+        return;   // 序列化炸了就别推，本地那份还在
+      }
+      // 发出去了才清；失败会拿同一份 payload 重试，墓碑不会丢。
+      pendingRemoved.clear();
+      doPush(payload);
+    }, 600);
+  } catch { /* ignore */ }
+}
+
+/** 从后端拉一份并和本地合并，返回合并结果（后端不可用时返回 null）。 */
+export async function pullSessions(): Promise<ChatSession[] | null> {
+  try {
+    const r = await fetch(SYNC_URL, { cache: 'no-store' });
+    if (!r.ok) return null;
+    const data = (await r.json()) as {
+      sessions?: ChatSession[];
+      deleted?: Record<string, number>;
+    };
+    const remote = Array.isArray(data?.sessions) ? data.sessions : [];
+    // 后端记着"哪些被删了"。别的设备删掉的，这台也要真的删掉，
+    // 否则本地那份会在下一次推送里把它又送回去。
+    const deleted = (data?.deleted && typeof data.deleted === 'object') ? data.deleted : {};
+    const merged = mergeSessions(loadSessions(), remote).filter((s) => !deleted[s.id]);
+    writeLocal(merged);
+    // 本地比后端"多"就补推一次。多有两种：多了会话，或者同一条会话本地消息更多。
+    // 只看条数会漏掉后一种——那台机器的旧记录就永远上不去，两个地址看起来对不上。
+    const remoteCount = new Map(remote.map((s) => [s.id, s.messages?.length ?? 0] as const));
+    const hasMore =
+      merged.length > remote.length ||
+      merged.some((s) => (s.messages?.length ?? 0) > (remoteCount.get(s.id) ?? 0));
+    if (hasMore) pushSessions(merged);
+    return merged;
+  } catch {
+    return null;
+  }
+}
+
+export function saveSessions(sessions: ChatSession[]): boolean {
+  const saved = writeLocal(sessions);
+  pushSessions(sessions);
+  return saved;
 }
 
 export function createSession(persona?: string): ChatSession {

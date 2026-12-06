@@ -42,6 +42,13 @@ Schema:
   meta     upsert 展示头（title/platform/kind/status/tags/cover/deliverables）
   read     打印整份 manifest
   latest   取最近一步（可按 --layer 过滤），供下游读上游
+  plan     登记工作流步骤表（先想清楚再做，跨轮不丢）
+  next     取第一个待办步骤，供下一轮/下一段接着做
+  advance  完成当前步骤并登记，打印下一个待办
+
+plan 存在顶层 `"plan"` 里，不影响 `steps` 日志和 `latest`：
+  {"goal": "...", "updated": ISO8601,
+   "steps": [{"skill": "...", "task": "...", "status": "todo|done"}]}
 
 数据文件默认 <项目根>/outputs/<主题>/.easel.json，可用 --data 覆盖。
 """
@@ -156,6 +163,97 @@ def cmd_record(args) -> None:
     print(json.dumps({"ok": True, "topic": data.get("topic"),
                       "step_index": len(data["steps"]) - 1, "step": step,
                       "path": str(path)},
+                     ensure_ascii=False, indent=2))
+
+
+# --------------------------------------------------------------------------- #
+# plan / next / advance（工作流：先落步骤表，再逐步推进，跨轮不丢）
+# --------------------------------------------------------------------------- #
+def _plan_of(data: dict) -> dict:
+    plan = data.get("plan")
+    return plan if isinstance(plan, dict) else {}
+
+
+def _todo_of(data: dict) -> list[dict]:
+    return [s for s in (_plan_of(data).get("steps") or [])
+            if isinstance(s, dict) and s.get("status", "todo") == "todo"]
+
+
+def _parse_plan_steps(raw: str | None) -> list[dict]:
+    """`技能|任务; 技能|任务` → 待办列表。任务可省，技能名不能省。"""
+    steps: list[dict] = []
+    for chunk in (raw or "").split(";"):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        skill, _, task = chunk.partition("|")
+        skill = skill.strip()
+        if not skill:
+            sys.exit("错误：--steps 每一项都要以技能名开头，格式「skill|一句话任务」")
+        steps.append({"skill": skill, "task": task.strip(), "status": "todo"})
+    if not steps:
+        sys.exit("错误：--steps 至少要有一项")
+    return steps
+
+
+def _init(data: dict, topic: str | None, path: Path, now: str) -> dict:
+    if data:
+        return data
+    return {"topic": topic or path.parent.name, "profile": "", "created": now,
+            "updated": now, "steps": []}
+
+
+def cmd_plan(args) -> None:
+    path = manifest_path(args.topic, args.data)
+    data = _init(load(path), args.topic, path, _now_iso())
+    now = _now_iso()
+    plan = {"goal": args.goal or "", "steps": _parse_plan_steps(args.steps),
+            "updated": now}
+    data["plan"] = plan
+    data["updated"] = now
+    atomic_write(path, data)
+    print(json.dumps({"ok": True, "topic": data.get("topic"), "plan": plan,
+                      "path": str(path)}, ensure_ascii=False, indent=2))
+
+
+def cmd_next(args) -> None:
+    path = manifest_path(args.topic, args.data)
+    data = load(path)
+    todo = _todo_of(data)
+    if not todo:
+        print(json.dumps({"found": False, "goal": _plan_of(data).get("goal", "")},
+                         ensure_ascii=False))
+        sys.exit(1)
+    print(json.dumps({"found": True, "goal": _plan_of(data).get("goal", ""),
+                      "step": todo[0], "remaining": len(todo)},
+                     ensure_ascii=False, indent=2))
+
+
+def cmd_advance(args) -> None:
+    """完成 plan 里的第一个待办（status=failed 时保留待办，方便重试）。"""
+    path = manifest_path(args.topic, args.data)
+    data = load(path)
+    todo = _todo_of(data)
+    if not todo:
+        sys.exit("错误：没有待办步骤（先 plan，或已经全部完成）")
+    now = _now_iso()
+    step = todo[0]
+    if args.status == "done":
+        step["status"] = "done"
+        step["at"] = now
+    data.setdefault("steps", []).append({
+        "layer": args.layer, "skill": step["skill"], "at": now,
+        "status": args.status, "outputs": _csv(args.outputs),
+        "upstream": _csv(args.upstream), "summary": args.summary or "",
+    })
+    _plan_of(data)["updated"] = now
+    data["updated"] = now
+    atomic_write(path, data)
+    remaining = _todo_of(data)
+    print(json.dumps({"ok": True, "done": step["skill"],
+                      "status": args.status,
+                      "next": remaining[0] if remaining else None,
+                      "remaining": len(remaining), "path": str(path)},
                      ensure_ascii=False, indent=2))
 
 
@@ -331,6 +429,49 @@ def _selftest() -> int:
         assert c == 0, "meta 应能初始化新主题"
         assert json.loads(run(["read", "--data", mp2])[1])["title"] == "T"
 
+        # 12) plan 落步骤表，next 取第一个待办
+        mp3 = str(Path(td) / "flow" / ".easel.json")
+        c, _ = run(["plan", "--data", mp3, "--topic", "工作流",
+                    "--goal", "出一条图文",
+                    "--steps", "skill-carousel-planner|定 12 页; baicatcha|出图配文; "
+                               "skill-quality-gate|自检"])
+        assert c == 0, "plan 应成功"
+        c, out = run(["next", "--data", mp3])
+        assert c == 0
+        step = json.loads(out)["step"]
+        assert step["skill"] == "skill-carousel-planner" and step["status"] == "todo"
+        assert json.loads(out)["remaining"] == 3, "剩余待办应含当前这一步"
+
+        # 13) advance 完成当前步，自动指向下一个待办
+        c, out = run(["advance", "--data", mp3, "--layer", "plan",
+                      "--outputs", "carousel-brief.md", "--summary", "12 页结构"])
+        assert c == 0
+        payload = json.loads(out)
+        assert payload["done"] == "skill-carousel-planner"
+        assert payload["next"]["skill"] == "baicatcha"
+        assert payload["remaining"] == 2
+
+        # 14) 失败步保留待办，下轮还会取到同一个技能
+        c, out = run(["advance", "--data", mp3, "--layer", "produce",
+                      "--status", "failed", "--summary", "生图接口 502"])
+        assert c == 0
+        assert json.loads(out)["next"]["skill"] == "baicatcha", "失败后应仍是同一步"
+        c, out = run(["next", "--data", mp3])
+        assert json.loads(out)["step"]["skill"] == "baicatcha"
+
+        # 15) plan 不影响 steps 日志与 latest
+        data = json.loads(run(["read", "--data", mp3])[1])
+        assert data["plan"]["goal"] == "出一条图文"
+        assert len(data["steps"]) == 2, "advance 应把已执行步骤记进 steps"
+        c, out = run(["latest", "--data", mp3])
+        assert json.loads(out)["step"]["status"] == "failed"
+
+        # 16) 全部做完后 next 退出码 1
+        run(["advance", "--data", mp3, "--layer", "produce", "--summary", "已出图"])
+        run(["advance", "--data", mp3, "--layer", "plan", "--summary", "自检通过"])
+        c, out = run(["next", "--data", mp3])
+        assert c == 1 and json.loads(out)["found"] is False
+
     print("manifest.py selftest: OK")
     return 0
 
@@ -379,6 +520,30 @@ def build_parser() -> argparse.ArgumentParser:
     lt.add_argument("--data")
     lt.add_argument("--layer", choices=LAYERS, help="只看某层的最近一步")
     lt.set_defaults(func=cmd_latest)
+
+    pl = sub.add_parser("plan", help="登记工作流步骤表")
+    pl.add_argument("--topic")
+    pl.add_argument("--data")
+    pl.add_argument("--goal", help="这次要交付什么（一句话）")
+    pl.add_argument("--steps", required=True,
+                    help="步骤表，格式「技能|任务; 技能|任务」（技能名在前）")
+    pl.set_defaults(func=cmd_plan)
+
+    nx = sub.add_parser("next", help="取第一个待办步骤")
+    nx.add_argument("--topic")
+    nx.add_argument("--data")
+    nx.set_defaults(func=cmd_next)
+
+    ad = sub.add_parser("advance", help="完成当前步骤并登记，打印下一个待办")
+    ad.add_argument("--topic")
+    ad.add_argument("--data")
+    ad.add_argument("--layer", required=True, choices=LAYERS)
+    ad.add_argument("--status", choices=STATUSES, default="done",
+                    help="done=标记完成；failed=保留待办，下轮重试")
+    ad.add_argument("--outputs", help="产物文件名，逗号分隔")
+    ad.add_argument("--upstream", help="消费的上游产物，逗号分隔")
+    ad.add_argument("--summary", help="一句话关键结论")
+    ad.set_defaults(func=cmd_advance)
 
     sub.add_parser("selftest", help="运行自测")
     return p

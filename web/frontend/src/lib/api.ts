@@ -1,3 +1,5 @@
+import { parsePersonas } from './personas';
+
 function getBasePath(): string {
   const path = window.location.pathname;
   const cleaned = path.replace(/\/index\.html$/, '').replace(/\/$/, '');
@@ -5,6 +7,16 @@ function getBasePath(): string {
 }
 
 const BASE = getBasePath();
+
+export class ApiError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
 
 async function request<T>(url: string, options?: RequestInit): Promise<T> {
   // 全部是动态应用接口（登录态/数据等），禁止浏览器 HTTP 缓存——否则 /api/accounts 等可能被启发式
@@ -19,7 +31,7 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
     } catch {
       /* 响应体不是 JSON，忽略 */
     }
-    throw new Error(detail || `请求失败（${res.status} ${res.statusText}）`);
+    throw new ApiError(detail || `请求失败（${res.status} ${res.statusText}）`, res.status);
   }
   return res.json() as Promise<T>;
 }
@@ -37,6 +49,7 @@ export interface HarnessSettingsResponse {
   models: Record<string, string>;
   sandbox: string;
   codex_auto_approve: boolean;
+  codex_effort?: string;
   locked: boolean;
   agents: { id: string; label: string; protocol: string; installed: boolean; install_hint: string }[];
 }
@@ -49,17 +62,70 @@ export interface HarnessModel {
   id: string;
   label: string;
   default: boolean;
+  efforts?: string[];
+  defaultEffort?: string;
+  inputModalities?: string[];
 }
 
 export function fetchHarnessModels(runtime: string): Promise<{ runtime: string; models: HarnessModel[] }> {
   return request(`/api/settings/harness/models/${encodeURIComponent(runtime)}`, { method: 'POST' });
 }
 
-export function saveHarnessSettings(runtime: string, model: string, sandbox: string, codexAutoApprove?: boolean): Promise<HarnessSettingsResponse> {
+export function saveHarnessSettings(runtime: string, model: string, sandbox: string, codexAutoApprove?: boolean, codexEffort?: string): Promise<HarnessSettingsResponse> {
   return request('/api/settings/harness', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ runtime, model, sandbox, codex_auto_approve: codexAutoApprove }),
+    body: JSON.stringify({ runtime, model, sandbox, codex_auto_approve: codexAutoApprove, codex_effort: codexEffort }),
+  });
+}
+
+export interface CodexStatus {
+  state: 'authenticated' | 'unauthenticated' | 'external' | 'unknown';
+  authType?: string;
+  windows: { window: string; usedPercent: number; windowDurationMins?: number; resetsAt?: number }[];
+  quotaNote?: string;
+  error?: { code: string; message: string };
+}
+
+export function fetchCodexStatus(): Promise<CodexStatus> {
+  return request('/api/settings/harness/codex/status');
+}
+
+export interface CodexLoginState {
+  id?: string;
+  state: 'idle' | 'starting' | 'pending' | 'success' | 'failed' | 'expired' | 'cancelled' | 'logging_out' | 'logged_out' | 'unknown';
+  method?: 'browser' | 'device';
+  authUrl?: string;
+  userCode?: string;
+  message?: string;
+}
+
+export function fetchCodexLogin(): Promise<CodexLoginState> {
+  return request('/api/settings/harness/codex/login');
+}
+
+export function startCodexLogin(method: 'browser' | 'device'): Promise<CodexLoginState> {
+  return request('/api/settings/harness/codex/login', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ method }),
+  });
+}
+
+export function cancelCodexLogin(id: string): Promise<CodexLoginState> {
+  return request('/api/settings/harness/codex/login/cancel', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id }),
+  });
+}
+
+export function logoutCodex(): Promise<CodexLoginState> {
+  return request('/api/settings/harness/codex/logout', { method: 'POST' });
+}
+
+export function probeCodex(model: string, effort: string): Promise<{
+  ok: boolean; model?: string; elapsedMs?: number; error?: { code: string; message: string };
+}> {
+  return request('/api/settings/harness/codex/probe', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model, effort }),
   });
 }
 
@@ -79,6 +145,33 @@ export interface SkillItem {
   layer: string;
   needsApi: boolean;
   apiConfigured: boolean;
+  /** 所属模块 id（平台×形态 / 通用），可能为空（未登记，默认启用） */
+  modules?: string[];
+  /** 模块开关的结果：false = agent 看不到这个技能 */
+  enabled?: boolean;
+}
+
+export interface SkillModule {
+  id: string;
+  title: string;
+  platform: string;
+  form: string;
+  skills: string[];
+  count: number;
+  enabled: boolean;
+}
+
+export interface SkillModulesState {
+  modules: SkillModule[];
+  unmapped: string[];
+  enabledModules: number;
+  totalModules: number;
+  enabledSkills: number;
+  totalSkills: number;
+  /** 当前对话引擎：openclaw / acp（AGY）/ api */
+  runtime?: string;
+  /** 只有 openclaw 需要重启网关；acp / api 下一轮自动生效 */
+  needsGatewayRestart?: boolean;
 }
 
 export interface ApiKeySpec {
@@ -173,7 +266,7 @@ export function fetchStatus(): Promise<StatusResponse> {
 }
 
 export function fetchPersonas(): Promise<PersonaItem[]> {
-  return request<PersonaItem[]>('/api/personas');
+  return request<unknown>('/api/personas').then(parsePersonas);
 }
 
 export function fetchPersonaDetail(name: string): Promise<PersonaDetail> {
@@ -202,18 +295,84 @@ export function deletePersona(name: string): Promise<{ ok: boolean; deleted: str
 }
 
 // ---- 热点雷达 ----
-/** all = 全网热搜（多平台分组）；resonance = 我的赛道（按画像共鸣度单组返回）。 */
 export type TrendMode = 'all' | 'resonance';
-export interface TrendItem {
-  title: string; hot: string; url: string;
-  platform?: string;   // 仅 mode=resonance：来源平台 key
-  label?: string;      // 仅 mode=resonance：来源平台中文名
-  score?: number;      // 仅 mode=resonance：共鸣分
+import { parseTrends, parseTrendSources, parseTrendManagement } from './trendValidation';
+
+async function trendRequest(url: string, options: RequestInit = {}, timeout = 10000): Promise<unknown> {
+  try {
+    const response = await fetch(`${BASE}${url}`, { cache: 'no-store', ...options, signal: AbortSignal.timeout(timeout) });
+    if (!response.body) throw new Error('热点接口未返回数据。');
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > 4 * 1024 * 1024) { await reader.cancel(); throw new Error('热点接口响应过大，已停止加载。'); }
+        chunks.push(value);
+      }
+    } finally { reader.releaseLock(); }
+    const bytes = new Uint8Array(size);
+    let offset = 0;
+    for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+    let data: unknown;
+    try {
+      const raw = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+      let depth = 0, quoted = false, escaped = false;
+      for (const char of raw) {
+        if (quoted) {
+          if (escaped) escaped = false;
+          else if (char === '\\') escaped = true;
+          else if (char === '"') quoted = false;
+        } else if (char === '"') quoted = true;
+        else if (char === '{' || char === '[') { if (++depth > 24) throw new Error(); }
+        else if (char === '}' || char === ']') depth--;
+      }
+      data = JSON.parse(raw);
+    } catch { throw new Error('热点接口响应格式异常，请稍后重试。'); }
+    if (!response.ok) {
+      const detail = data && typeof data === 'object' && 'detail' in data ? data.detail : null;
+      throw new Error(typeof detail === 'string' ? detail.slice(0, 240) : `热点请求失败（${response.status}）`);
+    }
+    return data;
+  } catch (error: unknown) {
+    if (error instanceof DOMException && ['TimeoutError', 'AbortError'].includes(error.name)) throw new Error('热点请求超时，请稍后重试。');
+    throw error instanceof Error ? error : new Error('热点请求失败，请稍后重试。');
+  }
 }
-export interface TrendGroup { platform: string; label: string; items: TrendItem[]; ok?: boolean; }
-export interface TrendsResponse { trends: TrendGroup[]; updated: number; mode?: TrendMode; }
-export function fetchTrends(platforms: string, limit = 12, mode: TrendMode = 'all'): Promise<TrendsResponse> {
-  return request(`/api/trends?platforms=${encodeURIComponent(platforms)}&limit=${limit}&mode=${mode}`);
+export interface TrendItem {
+  platform?: string; label?: string; score?: number;
+  id: string; title: string; hot: string; url: string; published_at: string | null;
+  heat: { value: number | null; text: string; unit: string };
+}
+export interface TrendGroup {
+  platform: string; label: string; items: TrendItem[]; ok: boolean;
+  status: 'fresh' | 'stale' | 'error'; stale: boolean; fetched_at: string | null;
+  last_attempt_at: number; error: { code: string; message: string } | null;
+}
+export interface TrendSource {
+  id: string; label: string; type: 'python' | 'http' | 'rss'; default: boolean; refresh_seconds: number;
+}
+export function fetchTrendSources() {
+  return trendRequest('/api/trends/sources').then(parseTrendSources);
+}
+export function fetchTrends(platforms?: string, limit = 12, mode: TrendMode = 'all') {
+  return trendRequest(`/api/trends?limit=${limit}&mode=${mode}${platforms === undefined ? '' : `&platforms=${encodeURIComponent(platforms)}`}`, {}, 130000).then(parseTrends);
+}
+export interface TrendManagedSource {
+  id: string; label: string; type: TrendSource['type'] | 'unknown'; enabled: boolean; default: boolean; builtin: boolean;
+}
+export function fetchTrendManagement() {
+  return trendRequest('/api/trends/manage').then(parseTrendManagement);
+}
+export async function updateTrendSource(value: Record<string, unknown>): Promise<{ id: string }> {
+  const result = await trendRequest('/api/trends/manage', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(value),
+  }, 15000);
+  if (!result || typeof result !== 'object' || !('ok' in result) || result.ok !== true || !('id' in result) || typeof result.id !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(result.id)) throw new Error('保存结果异常，请刷新数据源列表确认。');
+  return { id: result.id };
 }
 
 // ---- 内容排期 ----
@@ -258,15 +417,16 @@ export function deleteSchedule(id: string): Promise<{ ok: boolean }> {
 /** 互动数据；平台拿不到的指标为 null（或缺失），渲染时需按「无该指标」处理。 */
 export interface IdeaStats {
   views?: number | null; likes?: number | null; comments?: number | null;
+  collects?: number | null; shares?: number | null;
 }
 export interface Idea {
-  id: string; title: string; note: string; source: string; status: string; created: number;
+  id: string; title: string; note: string; source: string; source_url?: string; status: string; created: number;
   /** 作品链接；老数据可能缺失或为空串。 */
   url?: string;
   stats?: IdeaStats;
 }
 export type IdeaInput = {
-  title: string; note?: string; source?: string; status?: string; url?: string; stats?: IdeaStats;
+  title: string; note?: string; source?: string; source_url?: string; status?: string; url?: string; stats?: IdeaStats;
 };
 export function fetchIdeas(): Promise<Idea[]> { return request('/api/ideas'); }
 export function createIdea(item: IdeaInput): Promise<Idea> {
@@ -279,8 +439,138 @@ export function deleteIdea(id: string): Promise<{ ok: boolean }> {
   return request(`/api/ideas/${encodeURIComponent(id)}`, { method: 'DELETE' });
 }
 
+// ---- 选题 → 文案（点「做内容」时先读链接）----
+/** 「做内容」要带上的一条选题：标题 + 原链接，有备注/来源也一并交出去。 */
+export interface TopicRef {
+  title: string;
+  url?: string;
+  note?: string;
+  source?: string;
+}
+
+export interface LinkComment {
+  text: string;
+  likes?: number;
+  replies?: number;
+  author?: string;
+  ip?: string;
+}
+
+/** link_reader.py 的返回：抖音官方CLI/转写口播、YouTube 取字幕、网页抓正文。 */
+export interface LinkReadResult {
+  ok: boolean;
+  kind?: 'douyin' | 'youtube' | 'article' | string;
+  url?: string;
+  title?: string;
+  author?: string;
+  desc?: string;
+  /** 口播转写（视频类才有） */
+  transcript?: string;
+  transcript_source?: string;
+  cli_auth_required?: boolean;
+  video_attachment?: UploadedFile;
+  /** 最终交给模型的正文：有转写用转写，否则用简介/网页正文 */
+  text?: string;
+  chars?: number;
+  duration?: number;
+  published?: string;
+  tags?: string[];
+  stats?: IdeaStats;
+  comments?: LinkComment[];
+  warnings?: string[];
+  error?: string;
+  cached?: boolean;
+}
+
+export function readLink(
+  url: string,
+  opts?: {
+    asr?: boolean;
+    refresh?: boolean;
+    comments?: number;
+    model?: string;
+    withStats?: boolean;
+    preferCli?: boolean;
+    keepVideo?: boolean;
+    sessionId?: string;
+  },
+): Promise<LinkReadResult> {
+  const payload: Record<string, unknown> = {
+    url,
+    asr: opts?.asr !== false,
+    refresh: opts?.refresh === true,
+  };
+  if (opts?.comments && opts.comments > 0) payload.comments = opts.comments;
+  if (opts?.model) payload.model = opts.model;
+  if (opts?.withStats !== undefined) payload.with_stats = opts.withStats;
+  if (opts?.preferCli !== undefined) payload.prefer_cli = opts.preferCli;
+  if (opts?.keepVideo !== undefined) payload.keep_video = opts.keepVideo;
+  if (opts?.sessionId) payload.session_id = opts.sessionId;
+  return request('/api/link/read', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
+// ---- 抖音官方 CLI（douyin-open-cli）登录态与扫码 ----
+export interface DouyinCliStatus {
+  installed: boolean;
+  logged_in: boolean;
+  credential_status?: string;
+  expires_at?: string;
+  reauthorization_required?: boolean;
+  error?: string;
+}
+
+export interface DouyinCliLoginResp {
+  ok: boolean;
+  status: string;
+  logged_in: boolean;
+  has_qr?: boolean;
+  qr_url?: string;
+  expires_at?: string;
+  verification_url?: string;
+  retry_after_seconds?: number;
+  error?: string;
+}
+
+export function fetchDouyinCliStatus(): Promise<DouyinCliStatus> {
+  return request('/api/douyin-cli/status');
+}
+
+export function beginDouyinCliLogin(): Promise<DouyinCliLoginResp> {
+  return request('/api/douyin-cli/login/begin', { method: 'POST' });
+}
+
+export function completeDouyinCliLogin(): Promise<DouyinCliLoginResp> {
+  return request('/api/douyin-cli/login/complete', { method: 'POST' });
+}
+
 export function fetchSkills(): Promise<SkillItem[]> {
   return request<SkillItem[]>('/api/skills');
+}
+
+/** 技能模块（平台 × 形态 + 通用）与开关状态。 */
+export function fetchSkillModules(): Promise<SkillModulesState> {
+  return request<SkillModulesState>('/api/skills/modules');
+}
+
+/** 保存模块开关；返回应用结果（还需重启 gateway 才对新会话生效）。 */
+export function saveSkillModules(enabled: string[]): Promise<{
+  ok: boolean; modules: SkillModulesState; disabledSkills: number;
+  applied: { ok: boolean; changed: number; error?: string; backup?: string };
+}> {
+  return request('/api/skills/modules', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ enabled }),
+  });
+}
+
+/** 重启本机 gateway，让刚保存的技能开关生效。 */
+export function restartGateway(): Promise<{ ok: boolean; gatewayUp?: boolean; note?: string }> {
+  return request('/api/gateway/restart', { method: 'POST' });
 }
 
 export function fetchSkillDetail(name: string): Promise<SkillDetail> {
@@ -344,6 +634,26 @@ export function mediaUrl(path: string): string {
   return `${BASE}/api/media/${path.split('/').map(encodeURIComponent).join('/')}`;
 }
 
+/**
+ * 带版本号的媒体 URL。产物会就地重写（重跑某一页、重排 HTML），路径不变而内容变了；
+ * 只靠 mediaUrl 时浏览器会拿缓存里的旧字节，表现为「图重画了，界面还是老图」。
+ * 把文件 mtime 当版本号拼上去，文件一变 URL 就变，<img> 必然重新拉取。
+ */
+export function versionedMediaUrl(path: string, mtime?: number): string {
+  const url = mediaUrl(path);
+  if (!mtime) return url;
+  return `${url}${url.includes('?') ? '&' : '?'}v=${mtime}`;
+}
+
+/**
+ * 内容库网格卡片用的缩略图：图片/视频首帧经服务端缩放缓存后的小图 URL，
+ * 代替直接拉原图/整段视频——手机网络下这是加载慢的主因。w 为目标宽度（像素）。
+ */
+export function thumbUrl(path: string, mtime: number | undefined, w: number): string {
+  const url = `${BASE}/api/thumb/${path.split('/').map(encodeURIComponent).join('/')}?w=${w}`;
+  return mtime ? `${url}&v=${mtime}` : url;
+}
+
 /** 删除内容库里的文件或整个项目目录（系统数据受保护，后端会拒）。 */
 export function deleteOutput(path: string): Promise<{ ok: boolean; deleted: string }> {
   return request(`/api/output/${path.split('/').map(encodeURIComponent).join('/')}`, { method: 'DELETE' });
@@ -376,6 +686,27 @@ export function outputDownloadUrl(path: string): string {
   return `${BASE}/api/output/download/${path.split('/').map(encodeURIComponent).join('/')}`;
 }
 
+export interface OutputRevealResult {
+  ok: boolean;
+  /** 是否真的在服务器那台机器上弹出了文件夹窗口 */
+  opened: boolean;
+  /** opened=false 时的原因（无图形界面 / 缺 xdg-open 等） */
+  reason: string;
+  /** 文件绝对路径 */
+  path: string;
+  /** 所在文件夹绝对路径 */
+  dir: string;
+}
+
+/** 在运行本服务的电脑上打开文件所在文件夹（并尽量选中该文件）。 */
+export function revealOutput(path: string): Promise<OutputRevealResult> {
+  return request('/api/output/reveal', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path }),
+  });
+}
+
 export interface UploadedFile { id: string; name: string; path: string; }
 
 /** OpenClaw ask_user 问答题（SSE question 事件 payload）。 */
@@ -391,16 +722,18 @@ export interface ChatQuestion {
   id: string;              // gateway question record id (ask_...)
   questions: ChatQuestionItem[];
   expiresAtMs?: number;
+  status?: string;
 }
+export interface ChatQuestionClosed { id: string; status: string; }
 export async function answerQuestion(
   payload: { questionId: string; answers: Record<string, string[]>; resolvedBy?: string },
-): Promise<{ ok: boolean; error?: string }> {
+): Promise<{ ok: boolean; error?: string; status?: string; expired?: boolean }> {
   const res = await fetch(`${BASE}/api/chat/question/answer`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
   });
-  const data = await res.json().catch(() => ({})) as { ok?: boolean; error?: string };
-  return { ok: data.ok === true, error: data.error };
+  const data = await res.json().catch(() => ({})) as { ok?: boolean; error?: string; status?: string; expired?: boolean };
+  return { ok: data.ok === true, error: data.error, status: data.status, expired: data.expired };
 }
 
 /** 批量查 question 状态：过滤重放中已解决/已过期的旧题。 */
@@ -535,11 +868,30 @@ export interface PublishResult {
   pending?: boolean;
 }
 
+export interface PublishingPolicy {
+  mode: 'manual' | 'automated';
+  automaticSubmission: boolean;
+}
+
+export function fetchPublishingPolicy(): Promise<PublishingPolicy> {
+  return request('/api/publishing-policy');
+}
+
+/** Create a local export only; no social platform is contacted. */
+export function exportManualPackage(platform: string, payload: {
+  title: string; body: string; tags: string; media: string[]; reviewed: boolean;
+}): Promise<{ path: string; filename: string; published: false }> {
+  return request(`/api/manual-publish/${encodeURIComponent(platform)}/export`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+  });
+}
+
 /** 一键发布到某平台（真发布，--exec）。media 为 outputs 相对路径数组。
- * 抖音返回 {async:true}，需轮询 publishStatus；其他平台同步返回结果。 */
+ * 抖音返回 {async:true}，需轮询 publishStatus；其他平台同步返回结果。
+ * draft=true 表示存草稿（仅今日头条支持，落后台草稿箱不公开发布）。 */
 export function publishNow(
   platform: string,
-  payload: { title: string; body: string; media: string[]; tags?: string },
+  payload: { title: string; body: string; media: string[]; tags?: string; draft?: boolean; persona?: string },
 ): Promise<PublishResult> {
   return request<PublishResult>(`/api/publish/${encodeURIComponent(platform)}`, {
     method: 'POST',
@@ -653,6 +1005,7 @@ export function streamChat(
   // 这是「进行到哪一步」的唯一来源 —— 原始 token 流里没有任何工具事件。
   onSteps?: (steps: { id: string; name: string; status: string; dur_ms?: number | null }[]) => void,
   model?: string,
+  onQuestionClosed?: (q: ChatQuestionClosed) => void,
 ): AbortController {
   const controller = new AbortController();
   let lastEventId = 0;
@@ -695,6 +1048,11 @@ export function streamChat(
             const q = JSON.parse(data) as ChatQuestion;
             if (q && typeof q === 'object' && Array.isArray(q.questions)) onQuestion(q);
           } catch { /* 解析失败忽略 */ }
+        } else if (currentEvent === 'question_closed' && onQuestionClosed) {
+          try {
+            const closed = JSON.parse(data) as ChatQuestionClosed;
+            if (closed && typeof closed.id === 'string' && typeof closed.status === 'string') onQuestionClosed(closed);
+          } catch {}
         } else if (currentEvent === 'heartbeat') {
           // 防呆心跳：独立于 activity/thinking，仅作「未卡住」提示，不覆盖真实状态。
           if (onHeartbeat) { try { onHeartbeat(JSON.parse(data) as string); } catch { onHeartbeat(data); } }
@@ -762,8 +1120,12 @@ export function streamChat(
           : await fetch(`${BASE}/api/chat/jobs/${encodeURIComponent(turnId || '')}/stream?after=${lastEventId}`, {
               signal: controller.signal,
             });
-        if (!first && res.status === 404 && onRecoveryUnavailable) {
-          onRecoveryUnavailable();
+        // jobs 流 404 = 任务记录不存在（后端重启丢日志 / 首发请求 5xx 没起 supervisor）。
+        // 必须终结：旧逻辑依赖 onRecoveryUnavailable（新发送不传），不传时静默落进
+        // 无限重试（1s 一次 ×130 分钟），onError 永不触发，会话卡死在「自动续接」。
+        if (!first && res.status === 404) {
+          if (onRecoveryUnavailable) onRecoveryUnavailable();
+          else onError(new Error('任务记录不存在或已失效，无法续接；请重新发送'));
           return;
         }
         if (await consume(res)) return;
@@ -790,10 +1152,40 @@ export function streamChat(
   return controller;
 }
 
+/** Persisted state is historical evidence, not a worker liveness check. */
+export interface ChatRun {
+  turn_id: string;
+  tracking: 'persisted' | 'legacy';
+  state: 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled' | 'interrupted' | 'unknown';
+  backend?: string;
+  version?: number;
+  can_resume: false;
+}
+
+export function fetchChatRun(turnId: string, signal?: AbortSignal): Promise<ChatRun> {
+  return request(`/api/chat/jobs/${encodeURIComponent(turnId)}`, { signal });
+}
+
+export function updateChatRun(turnId: string, action: 'reconcile' | 'cancel-queued', version: number): Promise<ChatRun> {
+  return request(`/api/chat/jobs/${encodeURIComponent(turnId)}/${action}`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ expected_version: version }),
+  });
+}
+
 /** 取某会话最近一轮的完整结果（SSE 断线后据此取回）。 */
 export function fetchLastTurn(sessionId: string, turnId?: string): Promise<{ status: string; text: string; turn_id?: string }> {
   const query = turnId ? `?turn_id=${encodeURIComponent(turnId)}` : '';
   return request(`/api/chat/last/${encodeURIComponent(sessionId)}${query}`);
+}
+
+/** 打开对话时预热带 agent（只拉起进程，不花 token）。失败不影响正常对话。 */
+export function warmChat(sessionId: string): Promise<{ warmed: boolean; reason?: string }> {
+  return request('/api/chat/warm', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sessionId }),
+  });
 }
 
 // ═══ 设置面板 · 环境安装（install_tool 引擎桥） ═══
@@ -930,6 +1322,68 @@ export function saveChatTransport(transport: 'api' | 'openclaw'): Promise<ModelC
   });
 }
 
+// ═══ 生图：多套 API（开关选一套，后端写回 .env 的 IMG_*） ═══
+
+export interface ApiProfile {
+  id: string;
+  name: string;
+  baseUrl: string;
+  model: string;
+  keyMasked: string;
+  enabled: boolean;
+}
+
+export interface ApiProfileEntryInput {
+  id?: string;
+  name: string;
+  baseUrl: string;
+  model: string;
+  key: string;
+  enabled: boolean;
+}
+
+export interface ApiProfilesResponse {
+  entries: ApiProfile[];
+  note?: string;
+}
+
+export function fetchApiProfiles(): Promise<ApiProfilesResponse> {
+  return request('/api/settings/api-profiles');
+}
+
+export function saveApiProfiles(entries: ApiProfileEntryInput[]): Promise<ApiProfilesResponse> {
+  return request('/api/settings/api-profiles', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ entries }),
+  });
+}
+
+/** 打开某一套（endpoint 会把其余全部关掉并立刻写进 .env）。传空 id = 全部关掉。 */
+export function activateApiProfile(id: string): Promise<ApiProfilesResponse> {
+  return request('/api/settings/api-profiles/activate', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id }),
+  });
+}
+
+// ── 网络代理设置（EASEL_PROXY；更多设置页） ─────────────────────────
+
+export interface ProxySettings {
+  proxy: string;                       // 生效中的代理地址，空串=未配置
+  source: 'env' | 'envfile' | 'none';  // env=启动环境固定（只读）；envfile=.env 持久化
+}
+
+export function fetchProxySettings(): Promise<ProxySettings> {
+  return request('/api/settings/proxy');
+}
+
+export function saveProxySettings(proxy: string): Promise<{ ok: boolean; proxy: string; source: string }> {
+  return request('/api/settings/proxy', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ proxy }),
+  });
+}
+
 // （保存接口见上方 saveModelConfig）
 
 export interface SelftestResult { baseUrl: string; ok: boolean; ms: number; detail?: string }
@@ -957,6 +1411,8 @@ export interface LocalAgentInfo {
   openclawProvider: string | null;
   configProvider?: string | null;
   supported: boolean;
+  /** Independent execution engine; supported/configured still refer to OpenClaw providers. */
+  nativeRuntime?: string | null;
   configured: boolean;
   usableWithoutKey: boolean;
   loginHint: string;
@@ -1005,8 +1461,11 @@ export function fetchAvailableModels(
 export interface ModelOption {
   id: string;      // magpie 上的原始 id，如 clinepass/cline-pass/glm-5.3-flash
   label: string;   // 显示名
-  group: string;   // 分组（供应商），下拉里分节用
+  group: string;   // 分组：antigravity（反重力自带）/ magpie（本地中转）
+  engine?: string; // 选它要用的引擎：acp / openclaw（后端决定，前端只管透传）
   arg: string;     // 归一化后传给 openclaw --model 的形式（带 magpie/ 前缀）
+  default?: boolean; // 原生底座：是不是它自己的默认模型
+  supportsVideo?: boolean; // 是否支持直接看附件视频原片
 }
 
 export interface ModelList {
@@ -1014,8 +1473,9 @@ export interface ModelList {
   current: string;        // 当前记着的模型 id（空 = 用默认）
   currentArg: string;
   provider: string;
+  engine?: string;        // 当前在跑的引擎
   baseUrl: string;
-  error: string | null;   // 连不上中转时的原因（前端友好提示用）
+  error: string | null;   // 连不上时的原因（前端友好提示用）
 }
 
 /** 读可选的模型清单（refresh=true 绕过后端 60 秒缓存）。 */
@@ -1023,12 +1483,12 @@ export function fetchModels(refresh = false): Promise<ModelList> {
   return request(`/api/models${refresh ? '?refresh=true' : ''}`);
 }
 
-/** 记住选中的模型；传空串 = 恢复默认。 */
-export function selectModel(model: string): Promise<{ ok: boolean; current: string; arg?: string }> {
+/** 记住选中的模型，并切到它所属的引擎；传空串 = 恢复默认。 */
+export function selectModel(model: string, engine?: string): Promise<{ ok: boolean; current: string; arg?: string; engine?: string }> {
   return request('/api/models/select', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ model }),
+    body: JSON.stringify(engine ? { model, engine } : { model }),
   });
 }
 
@@ -1086,4 +1546,195 @@ export function douyinDownloadUrl(name: string): string {
 
 export function douyinExportUrl(name: string): string {
   return `${BASE}/api/douyin/export/${encodeURIComponent(name)}`;
+}
+
+// ── 海外选题情报（skill-overseas-intel / Weir API）──
+
+export interface OverseasUsage {
+  balance: number;
+  reserved: number;
+  available: number;
+  freeGrant?: { granted: number; remaining: number; resetsAt: string } | null;
+  tier: string;
+  spendingPaused: boolean;
+}
+
+export interface OverseasRun {
+  file: string;
+  kind: string;
+  key: string;
+  count: number;
+  at: string;
+  size: number;
+}
+
+export interface OverseasStatus {
+  has_key: boolean;
+  usage: OverseasUsage | null;
+  runs: OverseasRun[];
+}
+
+export interface OverseasResult {
+  ok: boolean;
+  file: string;
+  kind: string;
+  count: number;
+  items: Record<string, unknown>[];
+  truncated: boolean;
+  pushed: boolean;
+  credits: { charged: number; remaining: number } | null;
+  summary: { total_likes: number; max_likes: number; avg_likes: number };
+  log: string;
+}
+
+export interface OverseasRunReq {
+  mode: 'x-search' | 'reddit-search' | 'x-user' | 'reddit-user' | 'subreddit';
+  query?: string;
+  subreddit?: string;
+  user?: string;
+  lang?: string;
+  sort?: string;
+  time_window?: string;
+  min_likes?: number;
+  limit?: number;
+  push?: boolean;
+}
+
+export function fetchOverseasStatus(): Promise<OverseasStatus> {
+  return request('/api/overseas/status');
+}
+
+export function refreshOverseasUsage(): Promise<OverseasUsage> {
+  return request('/api/overseas/usage');
+}
+
+export function runOverseas(payload: OverseasRunReq): Promise<OverseasResult> {
+  return request('/api/overseas/run', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function overseasDownloadUrl(name: string): string {
+  return `${BASE}/api/overseas/download/${encodeURIComponent(name)}`;
+}
+
+// ---- 多模型赛马（工作台固定入口）----
+export interface ArenaModelOption {
+  id: string;
+  name: string;
+  group: string;
+}
+
+export interface ArenaConfigResp {
+  selected: string[];
+  available: ArenaModelOption[];
+  magpie_error?: string | null;
+}
+
+export interface ArenaHistoryItem {
+  dir_name: string;
+  snippet: string;
+  count: number;
+  running: boolean;
+  mtime: number;
+}
+
+export interface ArenaCandidatePage {
+  kind?: string;
+  title?: string;
+  narration?: string;
+  visual_zh?: string;
+  dialogues?: { speaker?: string; text?: string }[];
+}
+
+export interface ArenaCandidate {
+  index: number;
+  model: string;
+  assigned_tag: string;
+  ok: boolean;
+  elapsed_s: number;
+  endpoint?: string;
+  error?: string;
+  gates?: {
+    copy_gate_passed: boolean;
+    copy_gate_violations: number;
+    structure_sb_passed: boolean;
+    structure_cp_passed: boolean;
+    structure_violations?: unknown[];
+    p1_chars: number;
+    quote_leak_pages?: number[];
+  };
+  data?: {
+    flavor?: string;
+    opening_style?: string;
+    full_story?: string;
+    storyboard?: {
+      topic?: string;
+      structure_tag?: string;
+      pages?: ArenaCandidatePage[];
+    };
+    copy?: {
+      title?: string;
+      body?: string;
+      tags?: string[];
+      note?: string;
+    };
+  };
+}
+
+export interface ArenaStatusResp {
+  dir_name: string;
+  running: boolean;
+  error?: string;
+  models: string[];
+  source: string;
+  source_url?: string;
+  candidates: ArenaCandidate[];
+}
+
+export function fetchArenaConfig(): Promise<ArenaConfigResp> {
+  return request('/api/arena/config');
+}
+
+export function saveArenaConfig(models: string[]): Promise<{ ok: boolean; selected: string[] }> {
+  return request('/api/arena/config', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ models }),
+  });
+}
+
+export function fetchArenaHistory(): Promise<{ items: ArenaHistoryItem[] }> {
+  return request('/api/arena/history');
+}
+
+export function runArena(text: string, models: string[], sourceUrl?: string): Promise<{ ok: boolean; dir_name: string; models: string[] }> {
+  return request('/api/arena/run', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text, models, source_url: sourceUrl || '' }),
+  });
+}
+
+export function fetchArenaStatus(dirName: string): Promise<ArenaStatusResp> {
+  return request(`/api/arena/status/${encodeURIComponent(dirName)}`);
+}
+
+export function pickArenaCandidate(
+  dirName: string,
+  index: number,
+  opts?: { platform?: 'douyin' | 'xiaohongshu'; skip_structure_gate?: boolean },
+): Promise<{ ok: boolean; returncode: number; dir_name: string; output: string }> {
+  return request('/api/arena/pick', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      dir_name: dirName,
+      index,
+      platform: opts?.platform || 'douyin',
+      skip_structure_gate: opts?.skip_structure_gate === true,
+    }),
+  });
 }

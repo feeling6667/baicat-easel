@@ -12,6 +12,12 @@ build/
 .env
 .env.local
 .env.xhs
+# Local trend collector configuration can contain private endpoints/credentials.
+config/trend-sources.json
+config/trend-scripts.json
+config/trend-collectors/
+config/*.json.lock
+collectors/
 # setup.sh 默认把 Python 依赖装进项目内的 .venv（见 setup.sh 的虚拟环境分支）
 .venv/
 
@@ -72,6 +78,7 @@ profiles/*/
 
 # SKILL 自研原始版本（保留备查，含嵌套 git 仓库，不入库）
 skill-test/
+.playwright-cli/
 
 # 备份/临时文件
 *.bak
@@ -95,6 +102,23 @@ skills/builtin/video-production/vendor/**/node_modules/
 skills/builtin/video-production/vendor/**/.remotion/
 skills/builtin/video-production/vendor/**/models/
 skills/builtin/video-production/vendor/**/*large-v3*
-# banana-shim runtime lock (pid, not portable)
-banana-shim/guard.lock
-banana-shim/logs/
+
+# 故障评估报告运行产物（issue #108，CI 与本地 pytest --junitxml 输出）
+reports/
+
+# Local model credentials, runtime state and one-off diagnostics
+/.model_apis.json
+/scratch/
+/sessions/
+/_verify_thinkprogress/
+/_*.txt
+/_radar_tmp.json
+/aweme_detail_full.json
+/captured_api.json
+/outputs_list.txt
+/project_files.txt
+/banana-shim/debug/
+/banana-shim/ego-bridge/
+/banana-shim/guard.lock
+*.bak-*
+dist.bak-*/

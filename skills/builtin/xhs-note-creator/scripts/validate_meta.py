@@ -10,12 +10,15 @@ Checks (fatal unless noted). Common to both post_format:
 
 post_format == "image" (default when field absent):
 - card_count + cards required
-- card_count == len(cards) and in 3..9
+- card_count == len(cards) and in 10..20
 - cards[0].type == "cover", cards[-1].type == "ending", middle all "content"
 - every card: (title or content non-empty), cp_len(title)+cp_len(content) <= 80
 
 post_format == "video":
 - shots[] required, 6..12 items
+- division（可选，图与文案分工，见 references/image-copy-division.md）：
+  image_role / copy_role 必须一个是 story、一个是 viewpoint；
+  缺省只 WARN；卡片文字与 caption 的二元组重合度 > 42% 时 WARN（图讲故事时文案别再复述情节）
 - cards[] optional; if present, exactly 1 item with type=="cover"
 - every shot: index int, duration_sec > 0, narration/on_screen_text/visual non-empty,
   cp_len(narration) <= 30, cp_len(on_screen_text) <= 15
@@ -27,6 +30,7 @@ Usage: python3 validate_meta.py path/to/meta.json
 from __future__ import annotations
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -35,7 +39,24 @@ def cp_len(s: str) -> int:
     return len(s or "")
 
 
+def _bigrams(s: str) -> set[str]:
+    s = re.sub(r"[^\u4e00-\u9fffa-z0-9]", "", (s or "").lower())
+    return {s[i:i + 2] for i in range(len(s) - 1)}
+
+
+def text_overlap(a: str, b: str) -> float:
+    """两段文字的二元组重合度（0-1）。分母用较短那段：衡量短的那段有多少是重复的。"""
+    A, B = _bigrams(a), _bigrams(b)
+    if not A or not B:
+        return 0.0
+    return len(A & B) / min(len(A), len(B))
+
+
 def main() -> int:
+    try:  # Windows 控制台默认 gbk，中文提示会乱码
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
     parser = argparse.ArgumentParser(description="校验小红书图文/视频 meta.json")
     parser.add_argument("meta", help="meta.json 路径")
     args = parser.parse_args()
@@ -98,8 +119,8 @@ def main() -> int:
         else:
             if count is not None and count != len(cards):
                 err(f"card_count={count} != len(cards)={len(cards)}")
-            if not (3 <= len(cards) <= 9):
-                err(f"cards count must be 3..9, got {len(cards)}")
+            if not (10 <= len(cards) <= 20):
+                err(f"cards count must be 10..20, got {len(cards)}")
             for i, c in enumerate(cards):
                 t = c.get("type")
                 if i == 0 and t != "cover":
@@ -139,6 +160,31 @@ def main() -> int:
             if not (isinstance(cards, list) and len(cards) == 1
                     and cards[0].get("type") == "cover"):
                 err("for post_format=video, cards must be omitted or a single cover card")
+
+    # ── 图与文案分工（references/image-copy-division.md）──────────────────
+    division = meta.get("division")
+    if division is not None:
+        if not isinstance(division, dict):
+            err("division must be an object")
+        else:
+            ir, cr = division.get("image_role"), division.get("copy_role")
+            if ir not in ("story", "viewpoint"):
+                err(f"division.image_role must be 'story' or 'viewpoint', got {ir!r}")
+            if cr not in ("story", "viewpoint"):
+                err(f"division.copy_role must be 'story' or 'viewpoint', got {cr!r}")
+            if ir and cr and ir == cr:
+                err("division: 图讲故事/讲观点二选一，文案做另一半，两者不能相同")
+    elif post_format == "image":
+        warn("缺少 division 字段：建议写明这组图讲什么、文案讲什么（story / viewpoint）")
+
+    if post_format == "image" and isinstance(meta.get("cards"), list):
+        card_text = "".join(
+            f"{c.get('title', '')}{c.get('content', '')}"
+            for c in meta["cards"] if isinstance(c, dict))
+        ratio = text_overlap(card_text, cap)
+        if ratio > 0.42:
+            warn(f"卡片和 caption 文字重合度 {ratio:.0%}（偏高）：图讲故事时文案只讲观点，"
+                 f"别把情节和细节再讲一遍")
 
     for w in warns:
         print(f"WARN:  {w}")

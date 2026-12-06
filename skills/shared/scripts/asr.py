@@ -270,17 +270,37 @@ def _transcribe_audio(audio: Path, a) -> tuple[list[tuple[float, float, str]], d
 
     _ensure_proxy()
     # 模型解析：若传的是裸名（base/small…）且本地缓存目录已存在，优先用本地，
-    # 规避某些代理下 huggingface_hub 自动下载失败的问题；否则交给 faster-whisper 自动下载。
+    # 规避无代理或断网环境下 huggingface_hub 探测超时/下载失败；否则交给 faster-whisper 自动下载。
     model_ref = a.model
+    local_only = False
     if "/" not in a.model and not Path(a.model).exists():
-        local = Path.home() / ".cache" / "easel-models" / f"faster-whisper-{a.model}"
-        if (local / "model.bin").is_file():
-            model_ref = str(local)
-            print(f"[asr] 使用本地缓存模型 {local}", file=sys.stderr)
+        local_easel = Path.home() / ".cache" / "easel-models" / f"faster-whisper-{a.model}"
+        if (local_easel / "model.bin").is_file():
+            model_ref = str(local_easel)
+            local_only = True
+            print(f"[asr] 使用本地缓存模型 {local_easel}", file=sys.stderr)
+        else:
+            hf_snaps = (
+                Path.home() / ".cache" / "huggingface" / "hub"
+                / f"models--Systran--faster-whisper-{a.model}" / "snapshots"
+            )
+            if hf_snaps.is_dir():
+                cands = [
+                    d for d in hf_snaps.iterdir()
+                    if d.is_dir() and (d / "model.bin").is_file()
+                ]
+                if cands:
+                    newest = max(cands, key=lambda d: d.stat().st_mtime)
+                    model_ref = str(newest)
+                    local_only = True
+                    print(f"[asr] 使用本地 HF 缓存模型 {newest}", file=sys.stderr)
     print(f"[asr] 加载模型 {model_ref}（device={a.device} compute={a.compute_type}）"
           f"，首次会下载，请耐心等待……", file=sys.stderr)
     try:
-        model = WhisperModel(model_ref, device=a.device, compute_type=a.compute_type)
+        kwargs = {"device": a.device, "compute_type": a.compute_type}
+        if local_only:
+            kwargs["local_files_only"] = True
+        model = WhisperModel(model_ref, **kwargs)
     except Exception as e:  # noqa: BLE001
         _die(f"加载模型失败（可能是模型下载失败/网络/代理问题）: {e}"
              f"\n提示：可手动下载模型到 ~/.cache/easel-models/faster-whisper-{a.model}/"

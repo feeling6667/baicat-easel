@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react';
 import { buildProfile, profileBuildStatus } from '../lib/api';
 
-const PLATFORMS = ['小红书', '抖音', 'B站', '视频号', '公众号', '微博', '知乎'];
+const PLATFORMS = ['小红书', '抖音', 'B站', '视频号', '公众号', '微博', '知乎', '今日头条'];
 const TONES = ['专业严谨', '轻松幽默', '亲切日常', '犀利吐槽', '治愈温暖', '干货实用'];
 
 interface OnboardingWizardProps {
@@ -104,7 +104,7 @@ export default function OnboardingWizard({ onClose, onCreated }: OnboardingWizar
   const chip = (active: boolean): React.CSSProperties => ({
     padding: '6px 13px', borderRadius: 999, fontSize: 13, cursor: 'pointer',
     border: '1px solid var(--border)',
-    background: active ? 'var(--accent-gradient)' : 'var(--bg-elev)',
+    background: active ? 'var(--accent)' : 'var(--bg-elev)',
     color: active ? '#fff' : 'var(--text)',
   });
 

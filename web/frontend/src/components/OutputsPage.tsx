@@ -1,15 +1,15 @@
 import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import type { CSSProperties } from 'react';
 import {
-  fetchOutputs, fetchOutputContent, mediaUrl, deleteOutput, createOutputFolder, moveOutput,
-  outputDownloadUrl,
+  fetchOutputs, fetchOutputContent, versionedMediaUrl, thumbUrl, deleteOutput, createOutputFolder, moveOutput,
+  outputDownloadUrl, revealOutput,
 } from '../lib/api';
 import type { OutputNode, OutputMeta } from '../lib/api';
 import { renderMarkdown } from '../lib/sanitize';
 import { rewriteLocalLinks } from '../lib/linkifyOutputs';
 import {
   IconOutputs, IconImage, IconVideo, IconMusic, IconFile, IconFolder, IconFolderPlus, IconMove,
-  IconDownload, IconRefresh, IconChevron, IconTrash,
+  IconDownload, IconRefresh, IconChevron, IconTrash, IconFolderOpen,
 } from './icons';
 
 const FILTERS: { key: string; label: string }[] = [
@@ -99,8 +99,11 @@ function triggerDownload(path: string) {
 }
 
 function Thumb({ f, big }: { f: OutputNode | null; big?: boolean }) {
-  if (f && f.kind === 'image') return <img src={mediaUrl(f.path)} alt="" loading="lazy" />;
-  if (f && f.kind === 'video') return <video src={mediaUrl(f.path)} preload="metadata" muted />;
+  // 网格卡片一律走服务端缩略图（图片缩放小图 / 视频首帧截图），而不是拉原图或整段视频——
+  // 这是手机端内容库加载慢的主因；详情大图和灯箱仍用原图，见下方 preview()/lightbox。
+  if (f && (f.kind === 'image' || f.kind === 'video')) {
+    return <img src={thumbUrl(f.path, f.mtime, big ? 480 : 240)} alt="" loading="lazy" />;
+  }
   return <div className="gcard-ph">{kindIcon(f?.kind, big ? 34 : 30)}</div>;
 }
 
@@ -291,6 +294,22 @@ export default function OutputsPage({ jumpPath, onJumpHandled }: OutputsPageProp
     setToast(node.type === 'dir' ? `正在打包下载「${node.meta?.title || node.name}」…` : `正在下载「${node.name}」…`);
   }, []);
 
+  /**
+   * 打开源文件所在地：在「跑工作台的那台电脑」上弹出资源管理器并选中该文件。
+   * 手机经隧道访问时远端弹不出窗口，此时把绝对路径提示出来，不让按钮看起来没反应。
+   */
+  const reveal = useCallback(async (node: OutputNode, e?: React.MouseEvent) => {
+    e?.stopPropagation();
+    try {
+      const res = await revealOutput(node.path);
+      setToast(res.opened
+        ? `已在文件夹中打开：${res.dir}`
+        : `${res.reason || '无法打开文件夹'}；文件位置：${res.path}`);
+    } catch (err) {
+      setToast((err as Error).message || '打开所在文件夹失败');
+    }
+  }, []);
+
   const submitMove = useCallback(async () => {
     if (!moving || !moveDest || busy) return;
     setBusy(true);
@@ -348,7 +367,7 @@ export default function OutputsPage({ jumpPath, onJumpHandled }: OutputsPageProp
 
   const preview = () => {
     if (!selected) return null;
-    const url = mediaUrl(selected.path);
+    const url = versionedMediaUrl(selected.path, selected.mtime);
     if (selected.kind === 'image') return (
       <img src={url} alt={selected.name} onClick={() => openViewer(selected)} title="点开可左右滑动浏览同文件夹图片"
         style={{ maxWidth: '100%', borderRadius: 'var(--radius)', cursor: 'zoom-in' }} />
@@ -380,6 +399,7 @@ export default function OutputsPage({ jumpPath, onJumpHandled }: OutputsPageProp
       <div key={d.path} className="card card-hover gcard" onClick={() => enterDir(d.name)}>
         <div className="gcard-thumb">
           <span className="gcard-kind">{m?.kind ? (KIND_LABEL[m.kind] || m.kind) : '文件夹'}</span>
+          <button className="gcard-reveal" title="在这台电脑的资源管理器里打开" onClick={(e) => void reveal(d, e)}><IconFolderOpen size={14} /></button>
           <button className="gcard-dl" title="下载到本地（文件夹打包为 zip）" onClick={(e) => download(d, e)}><IconDownload size={14} /></button>
           <button className="gcard-move" title="移动到其他文件夹" onClick={(e) => { e.stopPropagation(); openMove(d); }}><IconMove size={14} /></button>
           <button className="gcard-del" title="删除" onClick={(e) => remove(d, e)}><IconTrash size={14} /></button>
@@ -403,6 +423,7 @@ export default function OutputsPage({ jumpPath, onJumpHandled }: OutputsPageProp
     <div key={f.path} className="card card-hover gcard" onClick={() => open(f)}>
       <div className="gcard-thumb">
         <span className="gcard-kind">{kindLabel(f)}</span>
+        <button className="gcard-reveal" title="在这台电脑的资源管理器里打开并选中" onClick={(e) => void reveal(f, e)}><IconFolderOpen size={14} /></button>
         <button className="gcard-dl" title="下载到本地" onClick={(e) => download(f, e)}><IconDownload size={14} /></button>
         <button className="gcard-move" title="移动到其他文件夹" onClick={(e) => { e.stopPropagation(); openMove(f); }}><IconMove size={14} /></button>
         <button className="gcard-del" title="删除" onClick={(e) => remove(f, e)}><IconTrash size={14} /></button>
@@ -420,18 +441,18 @@ export default function OutputsPage({ jumpPath, onJumpHandled }: OutputsPageProp
     <div className="gallery-page">
       <div className="gallery-head">
         <div>
-          <h1 className="page-title">
-            <IconOutputs size={21} />
-            <span className="crumb" onClick={() => goTo(0)}>内容库</span>
+          <h1 className="page-title">内容库</h1>
+          {stack.length > 0 && <nav className="gallery-breadcrumb" aria-label="内容库路径">
+            <button className="crumb" onClick={() => goTo(0)}>内容库</button>
             {stack.map((name, i) => (
               <span key={i}>
                 <span className="crumb-sep">/</span>
                 {i === stack.length - 1
                   ? (projectMeta?.title && i === 0 ? projectMeta.title : name)
-                  : <span className="crumb" onClick={() => goTo(i + 1)}>{name}</span>}
+                  : <button className="crumb" onClick={() => goTo(i + 1)}>{name}</button>}
               </span>
             ))}
-          </h1>
+          </nav>}
           <p className="page-subtitle">
             {atTop
               ? `按项目归档，共 ${roots.length} 个项目。点项目进去看成品与素材。`
@@ -520,10 +541,13 @@ export default function OutputsPage({ jumpPath, onJumpHandled }: OutputsPageProp
               <button className="icon-btn" onClick={() => setSelected(null)}>×</button>
             </div>
             <div className="drawer-body">{preview()}</div>
-            <div style={{ padding: '10px 16px', borderTop: '1px solid var(--border)', display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+            <div style={{ padding: '10px 16px', borderTop: '1px solid var(--border)', display: 'flex', justifyContent: 'flex-end', flexWrap: 'wrap', gap: 8 }}>
               {selected.kind === 'image' && (
                 <button className="btn btn-sm" onClick={() => openViewer(selected)}><IconImage size={13} /> 左右滑动浏览</button>
               )}
+              <button className="btn btn-sm" onClick={(e) => void reveal(selected, e)} title="在这台电脑的资源管理器里打开并选中该文件">
+                <IconFolderOpen size={13} /> 打开所在文件夹
+              </button>
               <button className="btn btn-sm" onClick={() => download(selected)}><IconDownload size={13} /> 下载到本地</button>
               <button className="btn btn-sm" onClick={() => openMove(selected)}><IconMove size={13} /> 移动到…</button>
               <button className="btn btn-sm btn-danger" onClick={(e) => remove(selected, e)}><IconTrash size={13} /> 删除此文件</button>
@@ -617,6 +641,9 @@ export default function OutputsPage({ jumpPath, onJumpHandled }: OutputsPageProp
                 <span className="lightbox-count">{viewer.index + 1} / {total}</span>
               </div>
               <div className="lightbox-actions">
+                <button className="lightbox-btn" onClick={() => void reveal(cur)} title="在这台电脑的资源管理器里打开并选中该文件">
+                  <IconFolderOpen size={14} /> 所在文件夹
+                </button>
                 <button className="lightbox-btn" onClick={() => download(cur)}><IconDownload size={14} /> 下载</button>
                 <button className="lightbox-btn" onClick={() => { closeViewer(); openMove(cur); }}><IconMove size={14} /> 移动</button>
                 <button className="lightbox-btn danger" onClick={() => void remove(cur)}><IconTrash size={14} /> 删除</button>
@@ -647,7 +674,7 @@ export default function OutputsPage({ jumpPath, onJumpHandled }: OutputsPageProp
                   <div className="lightbox-slide" key={n.path}>
                     {/* 只挂当前图与左右邻居，避免一次加载整文件夹 */}
                     {Math.abs(i - viewer.index) <= 1
-                      ? <img src={mediaUrl(n.path)} alt={n.name} draggable={false} />
+                      ? <img src={versionedMediaUrl(n.path, n.mtime)} alt={n.name} draggable={false} />
                       : null}
                   </div>
                 ))}

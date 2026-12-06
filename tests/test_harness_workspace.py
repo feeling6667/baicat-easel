@@ -164,3 +164,42 @@ def test_document_only_sync_preserves_memory_custom_skills_scripts_and_links(tmp
     context = (target / "CONTEXT.md").read_text(encoding="utf-8")
     assert f'cd "{root}"' in context
     assert str(root / ".venv" / "bin" / "python") in context
+
+
+def test_skills_guidance_lists_only_enabled_skills(tmp_path, monkeypatch):
+    """模块开关关掉一部分时，ACP/Codex 的提示词里只留启用技能的名字。"""
+    from easel import skill_modules
+
+    monkeypatch.setenv("EASEL_OPENCLAW_STATE_DIR", str(tmp_path / "state"))
+    skill_modules.reset_cache()
+    all_ids = [m["id"] for m in skill_modules.modules()]
+    skill_modules.set_enabled([i for i in all_ids if i != "gzh.changwen"])
+    try:
+        workspace_at(tmp_path)
+        request = RunRequest("hello", tmp_path, {"EASEL_AGENT_RUNTIME": "acp"})
+        instructions = harness_instructions(request)
+        assert "只有这些技能可用" in instructions
+        assert "skill-wechat-publisher" not in instructions
+        assert "baicatcha" in instructions
+        assert "公众号·长文" in instructions          # 关掉的模块要点名
+        assert str(tmp_path / "skills" / "builtin") in instructions
+    finally:
+        skill_modules.set_enabled(all_ids)
+        skill_modules.reset_cache()
+
+
+def test_skills_guidance_full_library_stays_short(tmp_path, monkeypatch):
+    """全部模块开着时不要往提示词里塞 153 个名字。"""
+    from easel import skill_modules
+
+    monkeypatch.setenv("EASEL_OPENCLAW_STATE_DIR", str(tmp_path / "state"))
+    skill_modules.reset_cache()
+    skill_modules.set_enabled([m["id"] for m in skill_modules.modules()])
+    try:
+        workspace_at(tmp_path)
+        request = RunRequest("hello", tmp_path, {"EASEL_AGENT_RUNTIME": "acp"})
+        instructions = harness_instructions(request)
+        assert "只有这些技能可用" not in instructions
+        assert str(tmp_path / "skills" / "builtin") in instructions
+    finally:
+        skill_modules.reset_cache()

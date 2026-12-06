@@ -4,11 +4,12 @@ import {
   fetchAnalyticsPlatforms, fetchAccountAnalytics,
 } from '../lib/api';
 import type {
-  TrendGroup, ScheduleItem, OutputNode, AccountItem, Idea,
+  TrendGroup, ScheduleItem, OutputNode, AccountItem, Idea, TopicRef,
   AnalyticsPlatform, AccountAnalytics, AccountWhoami,
 } from '../lib/api';
 import type { Page } from './Sidebar';
 import { getWhoamiCache, verifyStale } from '../lib/whoami';
+import ContentPanel from './ContentPanel';
 import {
   IconFire, IconCalendar, IconOutputs, IconChat, IconSkills, IconAccounts,
   IconIdea, IconPublish, IconChart,
@@ -35,7 +36,8 @@ interface DashboardProps {
   apiDirect: boolean;
   agentRuntime: string;
   onNavigate: (page: Page) => void;
-  onUseTopic: (title: string) => void;
+  // 卡片上只有标题，传字符串；上一层同时收字符串和完整选题（带链接）。
+  onUseTopic: (topic: TopicRef | string) => void;
 }
 
 const STATUS_LABEL: Record<string, string> = { idea: '选题', draft: '草稿', scheduled: '待发', published: '已发' };
@@ -62,9 +64,15 @@ export default function DashboardPage({ persona, gatewayStatus, apiDirect, agent
   const [anaWin, setAnaWin] = useState<'last' | 'day' | 'week' | 'month' | 'year'>('week');
   // whoami 自愈：登录态以真实 profile 为准（与账号页共享 localStorage 缓存）
   const [whoamiMap, setWhoamiMap] = useState<Record<string, AccountWhoami>>(() => getWhoamiCache());
+  // 与 AccountsPage 同款：卸载后不再触发 setState（whoami 每个平台要起浏览器，最慢数秒）
+  const aliveRef = useRef(true);
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => { aliveRef.current = false; };
+  }, []);
 
   useEffect(() => {
-    fetchTrends('weibo,douyin', 6).then((d) => setTrends(d.trends)).catch(() => {});
+    fetchTrends(undefined, 6).then((d) => setTrends(d.trends)).catch(() => {});
     fetchSchedule().then(setSchedule).catch(() => {});
     fetchOutputs().then(setOutputs).catch(() => {});
     fetchAccounts().then(setAccounts).catch(() => {});
@@ -79,6 +87,7 @@ export default function DashboardPage({ persona, gatewayStatus, apiDirect, agent
       // B 站走 cookie、公众号走凭证/官方 API 判定，都不起浏览器。
       const API_BASED = new Set(['bilibili', 'wechat-oa']);
       verifyStale(ps.filter((p) => !API_BASED.has(p.platform)).map((p) => p.platform), {
+        alive: () => aliveRef.current,
         onUpdate: (platform, r) => {
           setWhoamiMap((m) => ({ ...m, [platform]: r }));
           if (r.loggedIn) setAnaSel((s) => s || platform);
@@ -111,7 +120,9 @@ export default function DashboardPage({ persona, gatewayStatus, apiDirect, agent
 
   const hour = new Date().getHours();
   const greet = hour < 6 ? '夜深了' : hour < 12 ? '上午好' : hour < 14 ? '中午好' : hour < 18 ? '下午好' : '晚上好';
-  const todayStr = new Date().toISOString().slice(0, 10);
+  // 本地日期（与日历页 ymd 一致）：toISOString 是 UTC，会把「今天」错判成昨天/明天
+  const today = new Date();
+  const todayStr = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
   const upcoming = [...schedule]
     .filter((s) => s.date >= todayStr && s.status !== 'published')
     .sort((a, b) => (a.date + a.time).localeCompare(b.date + b.time)).slice(0, 5);
@@ -119,14 +130,14 @@ export default function DashboardPage({ persona, gatewayStatus, apiDirect, agent
   const pendingIdeas = ideas.filter((i) => i.status === 'pending');
   const loggedIn = accounts.filter((a) => a.loggedIn).length;
 
-  const quick: { label: string; page: Page; Icon: typeof IconChat }[] = [
-    { label: '开始对话', page: 'chat', Icon: IconChat },
-    { label: '看热点', page: 'trends', Icon: IconFire },
+  // 快捷入口：hero 里已经给了「开始对话 / 看热点」，这里只放剩下的
+  const shortcuts: { label: string; page: Page; Icon: typeof IconChat }[] = [
     { label: '拆爆款', page: 'breakdown', Icon: IconSkills },
     { label: '记选题', page: 'ideas', Icon: IconIdea },
     { label: '排日历', page: 'calendar', Icon: IconCalendar },
     { label: '去发布', page: 'publish', Icon: IconPublish },
     { label: '抓抖音', page: 'douyin', Icon: IconChart },
+    { label: '搜海外', page: 'overseas', Icon: IconFire },
   ];
 
   const stats: { label: string; value: string; page: Page; Icon: typeof IconChat }[] = [
@@ -136,231 +147,257 @@ export default function DashboardPage({ persona, gatewayStatus, apiDirect, agent
     { label: '已登录账号', value: `${loggedIn}/${accounts.length}`, page: 'accounts', Icon: IconAccounts },
   ];
 
+  // 一句话说清「现在能不能干活」——状态表述集中在这里，别再散落在页面各处
+  const ready = gatewayStatus === 'connected';
+  const statusLine = apiDirect
+    ? (ready ? '仅聊天模式已配置，随时可以开口。' : '还差一步：请先配置仅聊天模式的模型 API。')
+    : agentRuntime !== 'openclaw'
+      ? (ready ? `${agentRuntime} CLI 已安装，发条消息就能验证能不能用。` : `请先在服务器上安装并配置 ${agentRuntime} CLI。`)
+      : (ready ? '一切就绪。' : '网关未连接，先检查一下设置。');
+
   return (
     <div className="page-scroll dash-page">
-      <div className="dash-hero">
-        <h1 className="page-title" style={{ fontSize: 26 }}>{greet} 👋</h1>
-        <p className="page-subtitle">
-          {apiDirect ? (gatewayStatus === 'connected' ? '仅聊天模式已配置，可开始对话。' : '请先配置仅聊天模式的模型 API。')
-            : agentRuntime !== 'openclaw' ? (gatewayStatus === 'connected'
-            ? `${agentRuntime} CLI 已安装；原生登录及模型可用性请发送消息验证。`
-            : `请先在服务器安装并配置 ${agentRuntime} CLI。`)
-            : gatewayStatus === 'connected' ? '一切就绪。' : '⚠ 网关未连接。'}
-          {persona ? ` 当前画像「${persona}」。` : ' 通用模式——指定画像效果更好。'}
-          从热点到发布，一站式搞定今天的内容。
-        </p>
-        <div className="dash-quick">
-          {quick.map((q) => (
-            <button key={q.page} className="dash-quick-btn" onClick={() => onNavigate(q.page)}>
-              <q.Icon size={16} /><span>{q.label}</span>
-            </button>
-          ))}
+      {/* 问候 + 唯一主操作 */}
+      <header className="dash-hero">
+        <div className="dash-hero-main">
+          <p className="dash-hero-kicker">{todayStr} · {greet}</p>
+          <h1 className="dash-hero-title">
+            {pendingIdeas.length > 0 ? `今天有 ${pendingIdeas.length} 个选题等你写` : '今天想写点什么？'}
+          </h1>
+          <p className="dash-hero-sub">
+            {statusLine} {persona ? `当前画像「${persona}」。` : '现在是通用模式——指定画像效果更好。'}
+          </p>
         </div>
-      </div>
+        <div className="dash-hero-actions">
+          <button className="btn btn-primary" onClick={() => onNavigate('chat')}>
+            <IconChat size={16} /> 开始对话
+          </button>
+          <button className="btn" onClick={() => onNavigate('trends')}>
+            <IconFire size={16} /> 看热点
+          </button>
+        </div>
+      </header>
 
-      {/* 概览数字 */}
-      <div className="dash-stats">
+      {/* 四个数字：一张卡，四个格子 */}
+      <div className="card dash-statbar">
         {stats.map((s) => (
-          <button key={s.label} className="card card-hover dash-stat" onClick={() => onNavigate(s.page)}>
-            <span className="dash-stat-ic"><s.Icon size={18} /></span>
+          <button key={s.label} className="dash-stat" onClick={() => onNavigate(s.page)}>
             <span className="dash-stat-val">{s.value}</span>
-            <span className="dash-stat-label">{s.label}</span>
+            <span className="dash-stat-label"><s.Icon size={13} /> {s.label}</span>
           </button>
         ))}
       </div>
 
-      <div className="dash-grid">
-        {/* 今日热点 */}
-        <div className="card dash-card">
-          <div className="dash-card-head">
-            <span><IconFire size={16} /> 今日热点</span>
-            <button className="dash-more" onClick={() => onNavigate('trends')}>热点雷达 →</button>
-          </div>
-          {trends.length === 0 && <div className="dash-empty">热点加载中 / 需配置代理</div>}
-          {trends.map((g) => (
-            <div key={g.platform} className="dash-trend-group">
-              <div className="dash-trend-plat">{g.label}</div>
-              {g.items.slice(0, 3).map((it, i) => (
-                <div key={i} className="dash-trend-item" title={`${it.title}（点击做成内容）`}>
-                  <span className="dash-trend-title" onClick={() => onUseTopic(it.title)}>{it.title}</span>
+      {/* 其余入口：一行小字 */}
+      <div className="dash-shortcuts">
+        <span className="dash-shortcuts-label">常用</span>
+        {shortcuts.map((q) => (
+          <button key={q.page} className="dash-shortcut" onClick={() => onNavigate(q.page)}>{q.label}</button>
+        ))}
+      </div>
+
+      {/* 左列：要动手的；右列：查一下的 */}
+      <div className="dash-columns">
+        <div className="dash-col dash-col-main">
+          <ContentPanel className="dash-card" label="今天要做的" header={<div className="dash-card-head">
+              <span>今天要做的</span>
+              <button className="dash-more" onClick={() => onNavigate('ideas')}>选题库 →</button>
+            </div>}>
+            {pendingIdeas.length === 0 && (
+              <div className="dash-empty">还没攒选题。去热点雷达看看，遇到顺眼的点一下就收进来了。</div>
+            )}
+            {pendingIdeas.slice(0, 5).map((it) => (
+              <div key={it.id} className="dash-idea" onClick={() => onUseTopic(it.title)} title="点击做成内容">
+                <span className="dash-idea-title">{it.title}</span>
+                {it.source && <span className="badge">{it.source}</span>}
+                <span className="dash-idea-go">做内容 →</span>
+              </div>
+            ))}
+          </ContentPanel>
+
+          <ContentPanel className="dash-card" label="今日热点" header={<div className="dash-card-head">
+              <span>今日热点</span>
+              <button className="dash-more" onClick={() => onNavigate('trends')}>热点雷达 →</button>
+            </div>}>
+            {trends.length === 0 && <div className="dash-empty">热点加载中，或者需要先配好代理。</div>}
+            <div className="dash-trends">
+              {trends.map((g) => (
+                <div key={g.platform} className="dash-trend-group">
+                  <div className="dash-trend-plat">{g.label}{g.stale ? ' · 过期缓存' : ''}</div>
+                  {g.error && <div className="dash-empty">{g.error.message}</div>}
+                  {g.ok && g.items.length === 0 && <div className="dash-empty">采集成功，暂无热点</div>}
+                  {g.items.slice(0, 3).map((it, i) => (
+                    <button
+                      key={i}
+                      type="button"
+                      className="dash-trend-item"
+                      onClick={() => onUseTopic({ title: it.title, url: it.url, source: g.label })}
+                      title={`${it.title}（点击做成内容）`}
+                    >
+                      <span className="dash-trend-num">{i + 1}</span>
+                      <span className="dash-trend-title">{it.title}</span>
+                    </button>
+                  ))}
                 </div>
               ))}
             </div>
-          ))}
+          </ContentPanel>
         </div>
 
-        {/* 选题库 */}
-        <div className="card dash-card">
-          <div className="dash-card-head">
-            <span><IconIdea size={16} /> 选题库 · 待做</span>
-            <button className="dash-more" onClick={() => onNavigate('ideas')}>全部 →</button>
-          </div>
-          {pendingIdeas.length === 0 && <div className="dash-empty">还没攒选题，去热点雷达收藏几个吧</div>}
-          {pendingIdeas.slice(0, 5).map((it) => (
-            <div key={it.id} className="dash-idea" onClick={() => onUseTopic(it.title)} title="点击做成内容">
-              <span className="dash-idea-title">{it.title}</span>
-              {it.source && <span className="badge">{it.source}</span>}
-            </div>
-          ))}
-        </div>
+        <div className="dash-col dash-col-side">
+          <ContentPanel className="dash-card" label="近期排期" header={<div className="dash-card-head">
+              <span>近期排期</span>
+              <button className="dash-more" onClick={() => onNavigate('calendar')}>日历 →</button>
+            </div>}>
+            {upcoming.length === 0 && <div className="dash-empty">还没有排期，去日历安排一条。</div>}
+            {upcoming.map((s) => (
+              <div key={s.id} className="dash-sched" onClick={() => onNavigate('calendar')}>
+                <span className="dash-sched-date">{s.date.slice(5)}</span>
+                <span className="dash-sched-title">{s.platform ? `[${s.platform}] ` : ''}{s.title}</span>
+                <span className="badge">{STATUS_LABEL[s.status] || s.status}</span>
+              </div>
+            ))}
+          </ContentPanel>
 
-        {/* 近期排期 */}
-        <div className="card dash-card">
-          <div className="dash-card-head">
-            <span><IconCalendar size={16} /> 近期排期</span>
-            <button className="dash-more" onClick={() => onNavigate('calendar')}>日历 →</button>
-          </div>
-          {upcoming.length === 0 && <div className="dash-empty">暂无排期，去日历安排一条吧</div>}
-          {upcoming.map((s) => (
-            <div key={s.id} className="dash-sched" onClick={() => onNavigate('calendar')}>
-              <span className="dash-sched-date">{s.date.slice(5)}</span>
-              <span className="dash-sched-title">{s.platform ? `[${s.platform}] ` : ''}{s.title}</span>
-              <span className="badge">{STATUS_LABEL[s.status] || s.status}</span>
-            </div>
-          ))}
+          <ContentPanel className="dash-card" label="最近产物" header={<div className="dash-card-head">
+              <span>最近产物</span>
+              <button className="dash-more" onClick={() => onNavigate('outputs')}>内容库 →</button>
+            </div>}>
+            {recent.length === 0 && <div className="dash-empty">还没有产物，去对话里生成第一条。</div>}
+            {recent.map((g) => (
+              <div key={g.name} className="dash-output" onClick={() => onNavigate('outputs')}>
+                <span className="dash-output-name">{g.meta?.title || g.name}</span>
+                <span className="badge">{g.meta?.platform || (g.type === 'dir' ? `${g.fileCount ?? 0} 文件` : '单文件')}</span>
+              </div>
+            ))}
+          </ContentPanel>
         </div>
+      </div>
 
-        {/* 最近产物 */}
-        <div className="card dash-card dash-card-top">
-          <div className="dash-card-head">
-            <span><IconOutputs size={16} /> 最近产物</span>
-            <button className="dash-more" onClick={() => onNavigate('outputs')}>内容库 →</button>
-          </div>
-          {recent.length === 0 && <div className="dash-empty">还没有产物，去对话生成第一条吧</div>}
-          {recent.map((g) => (
-            <div key={g.name} className="dash-output" onClick={() => onNavigate('outputs')}>
-              <span className="dash-output-name">{g.meta?.title || g.name}</span>
-              <span className="badge">{g.meta?.platform || (g.type === 'dir' ? `${g.fileCount ?? 0} 文件` : '单文件')}</span>
-            </div>
-          ))}
-        </div>
-
-        {/* 创作数据（归因层）：选平台自动拉取登录账号的粉丝/获赞/关注 + 多窗口增长 + 近7日环比 + 最新笔记 */}
-        <div className="card dash-card dash-card-wide">
-          <div className="dash-card-head">
-            <span><IconAccounts size={16} /> 创作数据</span>
-            {anaSel && anaData[anaSel] && anaData[anaSel] !== 'loading' && (
-              <button className="dash-more" onClick={() => runAna(anaSel)}>刷新 →</button>
-            )}
-          </div>
-          {(() => {
-            const logged = anaPlats.filter((p) => p.loggedIn || whoamiMap[p.platform]?.loggedIn);
-            if (anaPlats.length === 0) return <div className="dash-empty">加载中 / 需配置代理</div>;
-            if (logged.length === 0) {
-              return (
-                <div className="dash-empty" onClick={() => onNavigate('accounts')} style={{ cursor: 'pointer' }}>
-                  去账号页登录后，这里看各平台粉丝 / 获赞 / 关注、增长趋势与最新笔记 →
-                </div>
-              );
-            }
-            const d = anaSel ? anaData[anaSel] : undefined;
-            const WIN: [typeof anaWin, string][] = [
-              ['last', '较上次'], ['day', '较昨日'], ['week', '较上周'], ['month', '较上月'], ['year', '较去年'],
-            ];
+      {/* 创作数据（归因层）：选平台自动拉取登录账号的粉丝/获赞/关注 + 多窗口增长 + 近7日环比 + 最新笔记 */}
+      <ContentPanel className="dash-card dash-card-wide" label="创作数据" header={<div className="dash-card-head">
+          <span>创作数据</span>
+          {anaSel && anaData[anaSel] && anaData[anaSel] !== 'loading' && (
+            <button className="dash-more" onClick={() => runAna(anaSel)}>刷新 →</button>
+          )}
+        </div>}>
+        {(() => {
+          const logged = anaPlats.filter((p) => p.loggedIn || whoamiMap[p.platform]?.loggedIn);
+          if (anaPlats.length === 0) return <div className="dash-empty">加载中，或者需要先配好代理。</div>;
+          if (logged.length === 0) {
             return (
-              <>
-                <div className="ana-plats">
-                  {logged.map((p) => (
-                    <button key={p.platform} className={`chip ${anaSel === p.platform ? 'active' : ''}`}
-                      onClick={() => runAna(p.platform)}>{p.name}</button>
-                  ))}
+              <div className="dash-empty" onClick={() => onNavigate('accounts')} style={{ cursor: 'pointer' }}>
+                去账号页登录后，这里看各平台粉丝 / 获赞 / 关注、增长趋势与最新笔记 →
+              </div>
+            );
+          }
+          const d = anaSel ? anaData[anaSel] : undefined;
+          const WIN: [typeof anaWin, string][] = [
+            ['last', '较上次'], ['day', '较昨日'], ['week', '较上周'], ['month', '较上月'], ['year', '较去年'],
+          ];
+          return (
+            <>
+              <div className="ana-plats">
+                {logged.map((p) => (
+                  <button key={p.platform} className={`chip ${anaSel === p.platform ? 'active' : ''}`}
+                    onClick={() => runAna(p.platform)}>{p.name}</button>
+                ))}
+              </div>
+              {!d && <div className="dash-empty">点上方平台查看该账号数据</div>}
+              {d === 'loading' && (
+                <div className="loading" style={{ padding: '28px 0' }}><div className="spinner" />抓取中…正在校验登录态并读取平台数据</div>
+              )}
+              {d === 'error' && (
+                <div className="dash-empty" style={{ color: 'var(--red)' }}>{anaErrors[anaSel] || '抓取失败，请稍后重试'}；点平台重试</div>
+              )}
+              {d && d !== 'loading' && d !== 'error' && (!d.loggedIn ? (
+                <div className="dash-empty" onClick={() => onNavigate('accounts')} style={{ cursor: 'pointer' }}>
+                  该平台登录态已失效，去账号页重登 →
                 </div>
-                {!d && <div className="dash-empty">点上方平台查看该账号数据</div>}
-                {d === 'loading' && (
-                  <div className="loading" style={{ padding: '28px 0' }}><div className="spinner" />抓取中…正在校验登录态并读取平台数据</div>
-                )}
-                {d === 'error' && (
-                  <div className="dash-empty" style={{ color: 'var(--red)' }}>{anaErrors[anaSel] || '抓取失败，请稍后重试'}；点平台重试</div>
-                )}
-                {d && d !== 'loading' && d !== 'error' && (!d.loggedIn ? (
-                  <div className="dash-empty" onClick={() => onNavigate('accounts')} style={{ cursor: 'pointer' }}>
-                    该平台登录态已失效，去账号页重登 →
+              ) : (
+                <div className="ana-body">
+                  {d.warning && <div className="dash-empty" role="status" style={{ gridColumn: '1 / -1' }}>{d.warning}</div>}
+                  {/* 概览 + 增长对比 */}
+                  <div className="ana-col ana-col-main">
+                    <div className="ana-id">{d.nickname ? `@${d.nickname}` : d.name}</div>
+                    <div className="ana-overview">
+                      {([['粉丝', 'followers'], ['获赞', 'likes'], ['关注', 'following']] as const).map(([label, key]) => {
+                        const w = d.growth?.[anaWin] ?? null;
+                        const g = w ? growthInfo(w[key as 'followers' | 'likes']) : null;
+                        return (
+                          <div key={key} className="ana-stat">
+                            <div className="ana-stat-val">{fmtNum(d[key])}</div>
+                            <div className="ana-stat-label">{label}</div>
+                            {g ? <div className="ana-stat-delta" style={{ color: g.color }}>{g.text}</div>
+                               : <div className="ana-stat-delta ana-muted">—</div>}
+                          </div>
+                        );
+                      })}
+                    </div>
+                    <div className="ana-wins">
+                      {WIN.map(([k, lab]) => (
+                        <button key={k} className={`ana-win ${anaWin === k ? 'on' : ''}`}
+                          onClick={() => setAnaWin(k)}>{lab}</button>
+                      ))}
+                    </div>
+                    <div className="ana-wins-note">
+                      {d.growth?.[anaWin]?.since_days != null
+                        ? `对比 ${d.growth[anaWin]!.since_days} 天前的快照`
+                        : '暂无该时段历史快照，多刷新几次即可积累对比'}
+                    </div>
                   </div>
-                ) : (
-                  <div className="ana-body">
-                    {d.warning && <div className="dash-empty" role="status" style={{ gridColumn: '1 / -1' }}>{d.warning}</div>}
-                    {/* 概览 + 增长对比 */}
-                    <div className="ana-col ana-col-main">
-                      <div className="ana-id">{d.nickname ? `@${d.nickname}` : d.name}</div>
-                      <div className="ana-overview">
-                        {([['粉丝', 'followers'], ['获赞', 'likes'], ['关注', 'following']] as const).map(([label, key]) => {
-                          const w = d.growth?.[anaWin] ?? null;
-                          const g = w ? growthInfo(w[key as 'followers' | 'likes']) : null;
+
+                  {/* 近7日平台指标 + 环比 */}
+                  <div className="ana-col ana-col-metrics">
+                    <div className="ana-sub">近 7 日 · 环比</div>
+                    {(d.metrics ?? []).length === 0 ? (
+                      <div className="dash-empty">该平台未提供近 7 日指标</div>
+                    ) : (
+                      <div className="ana-metrics">
+                        {(d.metrics ?? []).map((m) => {
+                          const vs = m.vs ?? '';
+                          const up = vs.startsWith('+');
+                          const has = vs && vs !== '-';
                           return (
-                            <div key={key} className="ana-stat">
-                              <div className="ana-stat-val">{fmtNum(d[key])}</div>
-                              <div className="ana-stat-label">{label}</div>
-                              {g ? <div className="ana-stat-delta" style={{ color: g.color }}>{g.text}</div>
-                                 : <div className="ana-stat-delta ana-muted">—</div>}
+                            <div key={m.label} className="ana-metric">
+                              <div className="ana-metric-val">{m.value}</div>
+                              <div className="ana-metric-label">{m.label}</div>
+                              {has && <div className="ana-metric-vs" style={{ color: up ? 'var(--trend-up)' : 'var(--trend-down)' }}>环比{vs}</div>}
                             </div>
                           );
                         })}
                       </div>
-                      <div className="ana-wins">
-                        {WIN.map(([k, lab]) => (
-                          <button key={k} className={`ana-win ${anaWin === k ? 'on' : ''}`}
-                            onClick={() => setAnaWin(k)}>{lab}</button>
+                    )}
+                  </div>
+
+                  {/* 最新笔记（可点进原文） */}
+                  <div className="ana-col ana-col-notes">
+                    <div className="ana-sub">最新笔记</div>
+                    {(d.notes ?? []).length === 0 ? (
+                      <div className="dash-empty">该账号暂无可读取的已发布笔记</div>
+                    ) : (
+                      <div className="ana-notes">
+                        {(d.notes ?? []).slice(0, 6).map((n, i) => (
+                          <a key={i} className="ana-note" href={n.url} target="_blank" rel="noreferrer" title={n.title}>
+                            {n.cover
+                              ? <img className="ana-note-cover" src={n.cover} alt="" referrerPolicy="no-referrer" />
+                              : <span className="ana-note-cover ana-note-cover-ph">📝</span>}
+                            <span className="ana-note-main">
+                              <span className="ana-note-title">{n.title || '(无标题)'}</span>
+                              {n.stat && <span className="ana-note-stat">{n.stat}</span>}
+                            </span>
+                            <span className="ana-note-go">↗</span>
+                          </a>
                         ))}
                       </div>
-                      <div className="ana-wins-note">
-                        {d.growth?.[anaWin]?.since_days != null
-                          ? `对比 ${d.growth[anaWin]!.since_days} 天前的快照`
-                          : '暂无该时段历史快照，多刷新几次即可积累对比'}
-                      </div>
-                    </div>
-
-                    {/* 近7日平台指标 + 环比 */}
-                    <div className="ana-col ana-col-metrics">
-                      <div className="ana-sub">近 7 日 · 环比</div>
-                      {(d.metrics ?? []).length === 0 ? (
-                        <div className="dash-empty">该平台未提供近 7 日指标</div>
-                      ) : (
-                        <div className="ana-metrics">
-                          {(d.metrics ?? []).map((m) => {
-                            const vs = m.vs ?? '';
-                            const up = vs.startsWith('+');
-                            const has = vs && vs !== '-';
-                            return (
-                              <div key={m.label} className="ana-metric">
-                                <div className="ana-metric-val">{m.value}</div>
-                                <div className="ana-metric-label">{m.label}</div>
-                                {has && <div className="ana-metric-vs" style={{ color: up ? 'var(--trend-up)' : 'var(--trend-down)' }}>环比{vs}</div>}
-                              </div>
-                            );
-                          })}
-                        </div>
-                      )}
-                    </div>
-
-                    {/* 最新笔记（可点进原文） */}
-                    <div className="ana-col ana-col-notes">
-                      <div className="ana-sub">最新笔记</div>
-                      {(d.notes ?? []).length === 0 ? (
-                        <div className="dash-empty">该账号暂无可读取的已发布笔记</div>
-                      ) : (
-                        <div className="ana-notes">
-                          {(d.notes ?? []).slice(0, 6).map((n, i) => (
-                            <a key={i} className="ana-note" href={n.url} target="_blank" rel="noreferrer" title={n.title}>
-                              {n.cover
-                                ? <img className="ana-note-cover" src={n.cover} alt="" referrerPolicy="no-referrer" />
-                                : <span className="ana-note-cover ana-note-cover-ph">📝</span>}
-                              <span className="ana-note-main">
-                                <span className="ana-note-title">{n.title || '(无标题)'}</span>
-                                {n.stat && <span className="ana-note-stat">{n.stat}</span>}
-                              </span>
-                              <span className="ana-note-go">↗</span>
-                            </a>
-                          ))}
-                        </div>
-                      )}
-                    </div>
+                    )}
                   </div>
-                ))}
-              </>
-            );
-          })()}
-        </div>
-      </div>
+                </div>
+              ))}
+            </>
+          );
+        })()}
+      </ContentPanel>
     </div>
   );
 }

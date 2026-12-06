@@ -1,144 +1,84 @@
-"""热点雷达回归测试：各平台响应格式归一化 + 取不到数据要能被识别出来。
-
-背景（2026-10-01）：热点雷达六个平台里三个是空的——B站其实是解析器的锅（备用源返回 50 条
-纯字符串数组，而解析器只认对象数组，全被丢掉），知乎/头条则是压根没有备用源且主源被限流。
-这个文件守住两件事：各家格式都解析得出来、以及"取不到"要和"真的没数据"分开。
-"""
+"""Built-in adapters retain upstream compatibility after moving out of web/app.py."""
 from __future__ import annotations
 
-import asyncio
 import sys
+import asyncio
+import web.app as web
+from easel.trends.service import TrendService
+from easel.trends import service as service_module
+from easel.trends.protocol import utc_now, CollectorError
 from pathlib import Path
 
 import pytest
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(PROJECT_ROOT))
-sys.path.insert(0, str(PROJECT_ROOT / "web"))
-
-import app as web  # noqa: E402
-
-
-@pytest.fixture(autouse=True)
-def isolated_trend_cache(monkeypatch):
-    monkeypatch.setattr(web, "_TREND_CACHE", {})
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from easel.trends import builtin
+from easel.trends.protocol import validate_payload
+from easel.trends.sources import load_sources
 
 
-# ---- 各家响应格式 ----
-
-def test_parse_hot_handles_plain_string_array():
-    """xxapi 的 B站热榜：data 就是一串标题字符串，没有对象包着。"""
-    items = web._parse_hot({"code": 200, "data": ["凉哈皮谈首登亚运解说台", "   ", "holymoly亚运金牌"]})
-    assert [i["title"] for i in items] == ["凉哈皮谈首登亚运解说台", "holymoly亚运金牌"]
-    assert all(i["hot"] == "" and i["url"] == "" for i in items)
-
-
-def test_parse_hot_handles_capitalized_fields():
-    """头条官方热榜：Title / HotValue / Url 全是大写开头，热度还会是数字。"""
-    items = web._parse_hot({"data": [
-        {"ClusterId": 1, "Title": "农民交公粮能否视同缴社保", "HotValue": 1234567,
-         "Url": "https://www.toutiao.com/trending/1/"},
-    ]})
-    assert items == [{"title": "农民交公粮能否视同缴社保", "hot": "1234567",
-                      "url": "https://www.toutiao.com/trending/1/"}]
-
-
-def test_parse_hot_handles_nested_target_and_rewrites_zhihu_url():
-    """知乎官方热榜：正文在 target 里，链接给的是 api.zhihu.com，要点开得换成网页地址。"""
-    items = web._parse_hot({"data": [
-        {"type": "hot_list_feed", "card_id": "Q_1",
-         "target": {"id": 2088649572151194406, "title": "迪拜航空客机返航",
-                    "url": "https://api.zhihu.com/questions/2088649572151194406",
-                    "metrics_area": {"text": "387 万热度"}}},
-    ]})
-    assert items == [{"title": "迪拜航空客机返航", "hot": "387 万热度",
-                      "url": "https://www.zhihu.com/question/2088649572151194406"}]
-
-
-def test_parse_hot_keeps_original_shape_working():
-    """60s 那套老格式（data 直接是对象数组）不能被新写法改坏。"""
-    items = web._parse_hot({"data": [{"title": "迪拜航空确认航班发生事故", "hot": "118万",
-                                      "url": "https://s.weibo.com/x"}]})
-    assert items == [{"title": "迪拜航空确认航班发生事故", "hot": "118万", "url": "https://s.weibo.com/x"}]
-
-
-def test_parse_hot_accepts_nested_data_wrapper():
-    items = web._parse_hot({"data": {"list": [{"word": "热词", "num": 42}]}})
-    assert items == [{"title": "热词", "hot": "42", "url": ""}]
-
-
-@pytest.mark.parametrize("bad", [
-    {}, {"data": None}, {"data": "不是列表"}, {"data": [1, 2, 3]}, {"data": [{"hot": "1"}]}, [],
+@pytest.mark.parametrize("response,hot,url", [
+    ({"data": ["标题", "   "]}, "", ""),
+    ({"data": [{"Title": "标题", "HotValue": 1234567, "Url": "https://example.com/1"}]},
+     "1234567", "https://example.com/1"),
+    ({"data": [{"target": {"title": "标题", "url": "https://api.zhihu.com/questions/123",
+                            "metrics_area": {"text": "387 万热度"}}}]},
+     "387 万热度", "https://www.zhihu.com/question/123"),
+    ({"data": [{"title": "标题", "hot": "118万", "url": "https://example.com/1"}]},
+     "118万", "https://example.com/1"),
+    ({"data": {"list": [{"word": "标题", "num": 42}]}}, "42", ""),
+    ({"data": {"data": [{"name": "标题"}]}}, "", ""),
 ])
-def test_parse_hot_returns_empty_on_junk(bad):
-    """垃圾/空响应要安静地返回空列表，不能抛异常（抛了整条平台就断）。"""
-    assert web._parse_hot(bad) == []
+def test_builtin_normalizes_upstream_shapes(response, hot, url):
+    assert builtin.parse_upstream(response) == [{"title": "标题", "url": url, "heat": {"text": hot}}]
 
 
-def test_trend_web_url_passes_through_other_urls():
-    assert web._trend_web_url("") == ""
-    assert web._trend_web_url("https://s.weibo.com/x") == "https://s.weibo.com/x"
-    assert web._trend_web_url("https://api.zhihu.com/questions/abc") == "https://api.zhihu.com/questions/abc"
+@pytest.mark.parametrize("bad", [{}, {"data": None}, {"data": "invalid"}, {"data": [1, 2]},
+                                  {"data": [{"hot": "1"}]}, []])
+def test_builtin_rejects_junk(bad):
+    assert builtin.parse_upstream(bad) == []
 
 
-# ---- 源表本身 ----
-
-def test_every_platform_has_a_source():
-    """每个能选中的平台都要有主源，别出现"按钮在但没人给它取数据"。"""
-    assert set(web.TREND_SOURCES) == set(web.TREND_LABELS)
-    for pf, (primary, backup) in web.TREND_SOURCES.items():
-        assert primary and primary.startswith("http"), f"{pf} 缺主源"
-        if backup:
-            assert backup.startswith("http")
-
-
-# ---- 接口：取不到 vs 真的没有 ----
-
-def test_trends_marks_unavailable_platform(monkeypatch):
-    """/api/trends 要给每个平台带 ok 标：空列表＝这个平台取不到，不是"今天没热搜"。"""
-    web._TREND_CACHE.clear()
-    monkeypatch.setattr(web, "_fetch_platform",
-                        lambda pf: [{"title": f"{pf} 的头条", "hot": "", "url": ""}] if pf == "weibo" else [])
-    data = asyncio.run(web.api_trends("weibo,bilibili", 15))
-    by_pf = {g["platform"]: g for g in data["trends"]}
-    assert by_pf["weibo"]["ok"] is True and len(by_pf["weibo"]["items"]) == 1
-    assert by_pf["bilibili"]["ok"] is False and by_pf["bilibili"]["items"] == []
-
-
-def test_trends_ignores_unknown_platform(monkeypatch):
-    """乱传平台名不能把接口带崩，也不能凭空多出渠道。"""
-    web._TREND_CACHE.clear()
-    monkeypatch.setattr(web, "_fetch_platform", lambda pf: [])   # 测试不打真实网络
-    data = asyncio.run(web.api_trends("weibo,不存在", 5))
-    assert [g["platform"] for g in data["trends"]] == ["weibo"]
-    assert [g["label"] for g in data["trends"]] == ["微博"]
-
-
-@pytest.mark.parametrize("primary_result", [None, {"data": []}, {"data": "invalid"}])
-def test_fetch_platform_falls_back_on_error_or_empty_response(monkeypatch, primary_result):
-    primary, backup = web.TREND_SOURCES["weibo"]
+@pytest.mark.parametrize("mode", ["exception", "empty", "malformed"])
+def test_builtin_falls_back_and_returns_wire_contract(monkeypatch, mode):
     calls = []
 
     def fetch(url):
         calls.append(url)
-        if url == primary:
-            if primary_result is None:
-                raise OSError("unavailable")
-            return primary_result
+        if len(calls) == 1:
+            if mode == "exception":
+                raise OSError("upstream unavailable")
+            if mode == "malformed":
+                return {"data": [{"title": "bad link", "url": "javascript:alert(1)"}]}
+            return {"data": []}
         return {"data": [{"title": "备用热点"}]}
 
-    monkeypatch.setattr(web, "_http_get_json", fetch)
-    assert web._fetch_platform("weibo") == [{"title": "备用热点", "hot": "", "url": ""}]
-    assert calls == [primary, backup]
+    monkeypatch.setattr(builtin, "fetch_json", fetch)
+    result = validate_payload(builtin.collect_platform("weibo"))
+    assert result["items"][0]["title"] == "备用热点"
+    assert calls == list(builtin.SOURCES["weibo"])
+
+
+@pytest.fixture(autouse=True)
+def isolated_trend_service(monkeypatch, tmp_path):
+    sources = load_sources(tmp_path, {})
+    monkeypatch.setattr(web, "_trend_registry", lambda: (sources, {}, []))
+    monkeypatch.setattr(web, "_TREND_SERVICE", TrendService())
 
 
 def test_trends_reuses_cached_items_when_all_sources_fail(monkeypatch):
-    items = [{"title": "缓存热点", "hot": "", "url": ""}]
-    web._TREND_CACHE["weibo"] = (0, items)
-    monkeypatch.setattr(web, "_fetch_platform", lambda platform: [])
-    data = asyncio.run(web.api_trends("weibo", 15))
-    assert data["trends"][0]["items"] == items
-    assert data["trends"][0]["ok"] is True
+    monkeypatch.setattr(service_module, "collect", lambda *args: {
+        "version": 1, "fetched_at": utc_now(), "items": [{"title": "缓存热点"}]})
+    first = asyncio.run(web.api_trends("weibo", 15))["trends"][0]
+    def fail(*args):
+        raise CollectorError("http_failed")
+    monkeypatch.setattr(service_module, "collect", fail)
+    for entry in web._TREND_SERVICE._entries.values():
+        entry.attempted_at = 0
+    group = asyncio.run(web.api_trends("weibo", 15))["trends"][0]
+    assert group["items"] == first["items"]
+    assert group["stale"] is True
+    assert group["error"]["code"] == "http_failed"
 
 
 # ---- 共鸣度打分与 mode 参数 ----
@@ -171,7 +111,12 @@ def _item(title: str) -> dict:
 
 def _stub_fetch(monkeypatch, payload: dict) -> None:
     """把 _fetch_platform 换成固定条目，测试不打真实网络。"""
-    monkeypatch.setattr(web, "_fetch_platform", lambda pf: [dict(i) for i in payload.get(pf, [])])
+    def fetch(source, environment, limit):
+        items = [dict(i) for i in payload.get(source.id, [])][:limit]
+        return {"platform": source.id, "label": source.label, "items": items, "ok": bool(items),
+                "status": "fresh" if items else "error", "stale": False, "fetched_at": utc_now(),
+                "last_attempt_at": 0, "error": None}
+    monkeypatch.setattr(web._TREND_SERVICE, "get", fetch)
 
 
 @pytest.mark.parametrize("title", RESONANCE_TITLES)
@@ -323,14 +268,25 @@ def test_api_trends_unknown_mode_falls_back_to_all(monkeypatch):
 
 def test_api_trends_resonance_mode_ok_follows_source_availability(monkeypatch):
     """共鸣组的 ok 跟着数据源走：全都取不到是 False；取到了但全被滤成硬新闻仍是 True。"""
-    monkeypatch.setattr(web, "_fetch_platform", lambda pf: [])
+    _stub_fetch(monkeypatch, {})
     data = asyncio.run(web.api_trends("weibo,douyin", 5, "resonance"))
     assert data["trends"][0]["ok"] is False and data["trends"][0]["items"] == []
 
-    web._TREND_CACHE.clear()
+    monkeypatch.setattr(web, "_TREND_SERVICE", TrendService())
     _stub_fetch(monkeypatch, {
         "weibo": [_item("央行降准，A股涨停")],
         "douyin": [_item("人工智能大会召开，多部门发布新政策")],
     })
     data = asyncio.run(web.api_trends("weibo,douyin", 5, "resonance"))
     assert data["trends"][0]["ok"] is True and data["trends"][0]["items"] == []
+def test_builtin_outage_is_not_successful_empty_result(monkeypatch):
+    monkeypatch.setattr(builtin, "fetch_json", lambda url: {"data": []})
+    with pytest.raises(RuntimeError):
+        builtin.collect_platform("weibo")
+
+
+def test_all_builtin_platforms_use_public_python_transport(tmp_path):
+    sources = load_sources(tmp_path, {})
+    assert {s.id for s in sources} == set(builtin.SOURCES)
+    assert all(s.type == "python" and Path(s.options["script"]).is_file() for s in sources)
+    assert {s.id for s in sources if s.default} == {"weibo", "douyin", "zhihu"}

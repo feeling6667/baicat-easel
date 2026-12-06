@@ -15,7 +15,14 @@
     * 本机已把它改成 `magpie/group/auto-glm-5-3-flash`。这里顺带复核一眼。
 
 输出一个英文 token（永远 exit 0，这是诊断工具）：
-  OK / EMPTY / MISSING / NOGATEWAY  [+ `|DEF=<primary>|GEMINI|MAGPIE`]
+  SKIP,RT=<底座>  /  OK / EMPTY / MISSING / NOGATEWAY  [+ `,DEF=<primary>,GEMINI|MAGPIE`]
+
+【本机补丁 2026-10-30】底座判定前置：
+  「原始流」是 OpenClaw gateway 独有的东西。本机当前跑 acp（反重力/AGY），
+  ACP 通过私有 stdio 按轮启动，压根没有 gateway、也没有 raw stream 文件。
+  以前这里一律先探 18789 → 必然 NOGATEWAY → 启动器弹窗报「对话会报连不上网关」，
+  实际对话完全正常，纯属误报。现在先问底座：非 openclaw 直接返回 SKIP,RT=xxx，
+  调用方（easel-start.ps1 / start-easel.cmd）按「不需要检查」处理。
 """
 
 from __future__ import annotations
@@ -28,6 +35,21 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 _SUSPECT_PREFIX = "google-gemini-cli/"
+
+
+def _runtime() -> str:
+    """当前 Agent 底座（openclaw / acp / api…）。读不到返回空串，调用方按旧逻辑走。
+
+    判定口径与 `easel gateway status` 完全一致（easel/commands/gateway.py:16），
+    不另起一套，否则两处会打架。
+    """
+    try:
+        from easel import harnesses
+        from easel.direct_api import read_settings
+        root = Path(__file__).resolve().parents[1]
+        return str(harnesses.settings(root / "outputs", read_settings())["runtime"])
+    except Exception:  # noqa: BLE001
+        return ""
 
 
 def _raw_stream_path() -> Path:
@@ -73,6 +95,11 @@ def _default_primary() -> str:
 
 
 def main() -> int:
+    runtime = _runtime()
+    if runtime and runtime != "openclaw":
+        # 非 OpenClaw 底座不经过 gateway，「原始流 / 默认模型」这两项无从谈起。
+        print(f"SKIP,RT={runtime}")
+        return 0
     if not _gateway_listening():
         print("NOGATEWAY")
         return 0

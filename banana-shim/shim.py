@@ -83,8 +83,10 @@ def load_backend(name: str):
     name = (name or "gemini").strip().lower()
     if name == "mock":
         import backend_mock as mod
-    elif name == "arena":
+    elif name in ("arena", "arena-ego", "ego"):
         import backend_arena as mod
+    elif name in ("arena-pw", "playwright-arena"):
+        import backend_arena_playwright as mod
     elif name in ("flow", "flow-web", "playwright"):
         import backend_flow as mod
     else:

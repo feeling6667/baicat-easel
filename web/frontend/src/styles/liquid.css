@@ -1,0 +1,139 @@
+/* ============================================================
+   液态折射层（Liquid Glass）—— 叠在 glass.css 之上
+   只在 Chrome / Edge 上生效（由 static/liquid-glass.js 判断后给元素打上 data-lg="refract"）；
+   Firefox / Safari 自动保持 glass.css 的磨砂效果，不受影响。
+   参考：
+     - JiaCheng2004/liquid-glass-react（canvas 生成位移图 → SVG 滤镜 → backdrop-filter 的整体架构）
+     - 「液态玻璃控件」资源包（画心人 simot0etf · YeMotion，MIT）——这份参考把真玻璃拆成六层：
+       背景模糊 / 边缘折射 / 高光暗边 / 色散彩边 / 彩色焦散影 / 场景。2026-12-01 照着其中三层补了效果：
+       ① 边缘加一圈彩虹细描边（锥形渐变 + 遮罩抠空，比藏在位移图里的色散明显很多）
+       ② 左上角一道弯折高光（径向渐变 + screen 混合，暗示这是弧面而不是平面）
+       ③ 投影换成跟主色一致的彩色光晕，不再是灰黑色阴影
+   ============================================================ */
+
+/* 壁纸加几颗边缘清楚一点的“光球”：折射要有轮廓才看得出弯折 */
+:root[data-liquid='on'] .app-layout {
+  background:
+    radial-gradient(circle at 18% 22%, rgba(90, 150, 255, 0.55) 0 150px, transparent 190px),
+    radial-gradient(circle at 78% 14%, rgba(255, 140, 200, 0.50) 0 130px, transparent 170px),
+    radial-gradient(circle at 62% 70%, rgba(150, 120, 255, 0.45) 0 170px, transparent 215px),
+    radial-gradient(circle at 30% 88%, rgba(70, 210, 190, 0.42) 0 120px, transparent 160px),
+    radial-gradient(circle at 92% 82%, rgba(255, 190, 110, 0.42) 0 110px, transparent 150px),
+    var(--wallpaper);
+  background-attachment: fixed;
+}
+:root[data-liquid='on'][data-theme='dark'] .app-layout {
+  background:
+    radial-gradient(circle at 18% 22%, rgba(60, 110, 255, 0.50) 0 150px, transparent 190px),
+    radial-gradient(circle at 78% 14%, rgba(220, 70, 160, 0.42) 0 130px, transparent 170px),
+    radial-gradient(circle at 62% 70%, rgba(120, 80, 255, 0.42) 0 170px, transparent 215px),
+    radial-gradient(circle at 30% 88%, rgba(20, 170, 150, 0.36) 0 120px, transparent 160px),
+    radial-gradient(circle at 92% 82%, rgba(255, 150, 60, 0.30) 0 110px, transparent 150px),
+    var(--wallpaper);
+  background-attachment: fixed;
+}
+
+/* 折射的玻璃更通透：白底更薄，边缘一圈焦散亮光，左上高光跟随鼠标。
+   :is(#easel-liquid, …) 只是为了把优先级抬到能盖过 glass.css 里的悬停样式 */
+:is(#easel-liquid, [data-lg='refract']) {
+  position: relative; /* 给下面两个伪元素（彩边、高光）定位用 */
+  --lg-tint: rgba(255, 255, 255, 0.26);
+  --lg-spec: rgba(255, 255, 255, 0.45);
+  /* 投影换成跟主色一致的彩色光晕（参考资源包里“彩色焦散影”那一层），不再用灰黑色阴影；
+     方向统一从左上来，所以影子落在右下，和左上角那道高光对应 */
+  --lg-glow: 0 20px 48px -8px color-mix(in srgb, var(--accent) 52%, transparent),
+             0 7px 20px -5px color-mix(in srgb, var(--accent-start) 40%, transparent);
+  background:
+    radial-gradient(280px circle at var(--lg-x, 22%) var(--lg-y, -12%), var(--lg-spec), transparent 62%) padding-box,
+    linear-gradient(var(--lg-tint), var(--lg-tint)) padding-box,
+    var(--glass-edge) border-box;
+  border: 1px solid transparent;
+  box-shadow:
+    inset 1.5px 1.5px 1px -0.5px rgba(255, 255, 255, 0.95),
+    inset -1.5px -1.5px 1px -0.5px rgba(255, 255, 255, 0.55),
+    inset 0 0 0 0.5px rgba(255, 255, 255, 0.45),
+    inset 0 0 22px rgba(255, 255, 255, 0.20),
+    0 2px 6px rgba(30, 40, 80, 0.05),
+    0 14px 40px rgba(40, 50, 110, 0.14),
+    var(--lg-glow);
+}
+:root[data-theme='dark'] :is(#easel-liquid, [data-lg='refract']) {
+  --lg-tint: rgba(28, 30, 42, 0.34);
+  --lg-spec: rgba(255, 255, 255, 0.12);
+  --lg-glow: 0 20px 48px -8px color-mix(in srgb, var(--accent-start) 42%, transparent),
+             0 7px 20px -5px color-mix(in srgb, var(--accent-start) 32%, transparent);
+  box-shadow:
+    inset 1.5px 1.5px 1px -0.5px rgba(255, 255, 255, 0.28),
+    inset -1.5px -1.5px 1px -0.5px rgba(255, 255, 255, 0.12),
+    inset 0 0 0 0.5px rgba(255, 255, 255, 0.10),
+    inset 0 0 22px rgba(255, 255, 255, 0.05),
+    0 14px 40px rgba(0, 0, 0, 0.45),
+    var(--lg-glow);
+}
+/* 悬停：玻璃稍微“鼓”起来、更亮一点，光晕也跟着亮一档 */
+:is(#easel-liquid, [data-lg='refract']):hover {
+  --lg-tint: rgba(255, 255, 255, 0.36); --lg-spec: rgba(255, 255, 255, 0.6);
+  --lg-glow: 0 24px 56px -10px color-mix(in srgb, var(--accent) 48%, transparent),
+             0 8px 22px -6px color-mix(in srgb, var(--accent-start) 36%, transparent);
+}
+:root[data-theme='dark'] :is(#easel-liquid, [data-lg='refract']):hover {
+  --lg-tint: rgba(36, 38, 52, 0.42); --lg-spec: rgba(255, 255, 255, 0.18);
+  --lg-glow: 0 24px 56px -10px color-mix(in srgb, var(--accent-start) 38%, transparent),
+             0 8px 22px -6px color-mix(in srgb, var(--accent-start) 28%, transparent);
+}
+
+/* ---- 彩虹描边（参考资源包的「色散彩边」）----
+   锥形渐变只画在描边那一圈宽度上（padding + mask-composite: exclude 抠掉中间），
+   比藏在 SVG 位移图里的色散明显得多，这是玻璃“五颜六色”最主要的来源。 */
+[data-lg='refract']::before {
+  content: '';
+  position: absolute; inset: 0; border-radius: inherit;
+  box-sizing: border-box; padding: 2px;
+  background: conic-gradient(from 200deg,
+    rgba(255, 255, 255, 0.95), rgba(110, 195, 255, 0.88) 14%, rgba(255, 255, 255, 0.16) 27%,
+    rgba(255, 196, 130, 0.88) 41%, rgba(255, 255, 255, 0.9) 51%, rgba(255, 130, 195, 0.88) 64%,
+    rgba(255, 255, 255, 0.16) 77%, rgba(120, 225, 205, 0.88) 91%, rgba(255, 255, 255, 0.95));
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  pointer-events: none;
+  opacity: 0.9;
+}
+:root[data-theme='dark'] [data-lg='refract']::before { opacity: 0.55; }
+
+/* ---- 左上角弯折高光（参考资源包的「高光暗边」）----
+   不用整片光斑，照资源包原版的做法：只在左上 1/4 范围画两条白边，
+   再用径向遮罩把远离角落的部分淡出去，看起来像玻璃折了一下、翘起一点边 */
+[data-lg='refract']::after {
+  content: '';
+  position: absolute; left: 3px; top: 3px; width: 54%; height: 54%;
+  border-top: 3px solid rgba(255, 255, 255, 0.95);
+  border-left: 3px solid rgba(255, 255, 255, 0.95);
+  border-radius: inherit;
+  -webkit-mask-image: radial-gradient(100% 100% at 0 0, #000 32%, transparent 72%);
+  mask-image: radial-gradient(100% 100% at 0 0, #000 32%, transparent 72%);
+  pointer-events: none;
+}
+:root[data-theme='dark'] [data-lg='refract']::after {
+  border-top-color: rgba(255, 255, 255, 0.45);
+  border-left-color: rgba(255, 255, 255, 0.45);
+}
+/* 按钮类玻璃（胶囊）太小，彩边/高光会糊成一团，比例也不对，就不加了，靠原来的描边和光斑足够 */
+.btn[data-lg='refract']::before, .btn[data-lg='refract']::after,
+.dash-shortcut[data-lg='refract']::before, .dash-shortcut[data-lg='refract']::after {
+  display: none;
+}
+/* 输入栏聚焦时保留蓝色光圈 */
+:is(#easel-liquid, .composer[data-lg='refract']):focus-within {
+  box-shadow:
+    inset 1.5px 1.5px 1px -0.5px rgba(255, 255, 255, 0.95),
+    inset 0 0 22px rgba(255, 255, 255, 0.2),
+    var(--glow);
+}
+
+/* 设置面板是“厚玻璃”：折射照样有，但白底要厚，表单才读得清 */
+:is(#easel-liquid, .settings-panel[data-lg='refract']),
+:is(#easel-liquid, .settings-panel[data-lg='refract']):hover { --lg-tint: rgba(250, 251, 255, 0.80); --lg-spec: rgba(255, 255, 255, 0.35); }
+:root[data-theme='dark'] :is(#easel-liquid, .settings-panel[data-lg='refract']),
+:root[data-theme='dark'] :is(#easel-liquid, .settings-panel[data-lg='refract']):hover { --lg-tint: rgba(34, 36, 48, 0.82); --lg-spec: rgba(255, 255, 255, 0.08); }
+:is(#easel-liquid, .settings-panel[data-lg='refract']) { border-radius: 30px; }

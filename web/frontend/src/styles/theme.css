@@ -1,45 +1,89 @@
+/* ============================================================
+   深色模式 = 只换一套变量。
+   以前是「每个组件补一条 .dark 规则」，所以永远补不全；现在组件里只用
+   var(--x)，这里把同一批变量换一组值就够了。
+   真要写例外，放到文件最底下的「例外」区，并注明为什么。
+   ============================================================ */
+
 :root { color-scheme: light; }
 
 :root[data-theme='dark'] {
   color-scheme: dark;
-  --bg: #14171e;
-  --bg-elev: #1b2029;
-  --surface: #1e242e;
-  --surface-2: #252c37;
-  --surface-hover: #2d3643;
-  --border: #333d4b;
-  --border-strong: #4a586a;
+  --primary-bg: #edf0f5;
+  --primary-hover-bg: #cdd6e3;
+  --primary-text: #14171e;
+
+  /* 中性色 */
+  --paper: #101319;
+  --bg: #12151b;
+  --bg-elev: #181c24;
+  --surface: #191d26;
+  --surface-2: #1f242e;
+  --surface-hover: #262c38;
+  --border: #2c3340;
+  --border-strong: #414a59;
   --text: #edf0f5;
-  --text-secondary: #b1bbc9;
-  --text-tertiary: #95a1b3;
+  --text-secondary: #a8b1bf;
+  --text-tertiary: #8b95a4;
+
+  /* 主色：底用中等青（配白字），文字用亮青（配深底） */
+  --accent: #2b98a2;
   --accent-start: #63c9cf;
-  --accent-end: #a1b4fa;
-  --accent-soft: rgba(115, 151, 222, 0.17);
-  --accent-gradient: linear-gradient(135deg, #167d89, #485eb4);
-  --accent-gradient-soft: linear-gradient(135deg, #25364b, #37303a);
-  --green: #6bd499;
-  --green-soft: rgba(70, 190, 128, 0.15);
-  --amber: #f1bd69;
-  --amber-soft: rgba(228, 163, 65, 0.15);
-  --red: #f58f98;
-  --red-soft: rgba(233, 102, 115, 0.15);
-  --trend-up: #83caa3;
-  --trend-down: #df969c;
-  --code-bg: #171c24;
+  --accent-end: #8ed9de;
+  --accent-soft: rgba(99, 201, 207, 0.13);
+  --accent-soft-strong: rgba(99, 201, 207, 0.22);
+  --accent-gradient-soft: linear-gradient(135deg, #1d2b31, #232a3a);
+
+  /* 大面 */
+  --page-backdrop:
+    radial-gradient(circle at 22% 6%, rgba(40, 92, 104, 0.26), transparent 38%),
+    radial-gradient(circle at 78% 10%, rgba(104, 74, 52, 0.16), transparent 40%),
+    var(--bg);
+  --sidebar-bg: linear-gradient(180deg, #161a21, #14171d);
+  --overlay: rgba(0, 0, 0, 0.62);
+  --on-accent: #ffffff;
+
+  /* 毛玻璃：深色下用一层很淡的白，描边也只亮一点，避免像块塑料 */
+  --glass-bg: rgba(30, 36, 46, 0.52);
+  --glass-border: rgba(255, 255, 255, 0.10);
+  --glass-shadow: 0 12px 38px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.07);
+  --glass-tint: rgba(255, 255, 255, 0.055);
+  --dash-wash:
+    radial-gradient(780px 480px at 8% -6%, rgba(19, 125, 135, 0.22), transparent 64%),
+    radial-gradient(680px 430px at 94% 0%, rgba(150, 90, 60, 0.18), transparent 62%),
+    radial-gradient(860px 560px at 60% 106%, rgba(70, 84, 150, 0.20), transparent 64%);
+  --btn-ink-bg: #e9edf3;
+  --btn-ink-fg: #14171d;
+
+  /* 语义色 */
+  --green: #5fce93;
+  --green-soft: rgba(95, 206, 147, 0.15);
+  --trend-up: #6fd39c;
+  --trend-down: #e398a0;
+  --amber: #eab765;
+  --amber-soft: rgba(228, 163, 65, 0.16);
+  --red: #f0838d;
+  --red-soft: rgba(233, 102, 115, 0.16);
+  /* 深底上这三种颜色本身够亮，文字版直接用同一个值 */
+  --green-ink: #5fce93;
+  --amber-ink: #eab765;
+  --red-ink: #f0838d;
+  --code-bg: #0e1116;  /* 比页面底色再深一档，代码块才分得出来 */
+
+  /* 分区色 */
   --layer-discover: #64c6f2;
   --layer-plan: #b69afa;
   --layer-produce: #f38dbd;
   --layer-publish: #64d3b0;
-  --layer-attribute: #f1bd69;
+  --layer-attribute: #eab765;
   --layer-general: #a2b3c9;
-  --bg-elevated: var(--bg-elev);
-  --bg-subtle: var(--surface-2);
-  --text-strong: var(--text);
-  --danger: var(--red);
-  --shadow-sm: 0 1px 4px rgba(0, 0, 0, 0.16);
-  --shadow-md: 0 10px 30px rgba(0, 0, 0, 0.24);
-  --shadow-lg: 0 20px 50px rgba(0, 0, 0, 0.36);
-  --glow: 0 0 0 1px rgba(99, 201, 207, 0.25), 0 10px 30px rgba(0, 0, 0, 0.2);
+
+  /* 阴影：深色下比亮色更沉，但不能糊成一团 */
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35), 0 1px 3px rgba(0, 0, 0, 0.25);
+  --shadow-md: 0 2px 6px rgba(0, 0, 0, 0.30), 0 14px 32px rgba(0, 0, 0, 0.38);
+  --shadow-lg: 0 28px 70px rgba(0, 0, 0, 0.55);
+  --ring: 0 0 0 3px var(--accent-soft);
+  --glow: 0 0 0 1px rgba(99, 201, 207, 0.22), 0 10px 30px rgba(0, 0, 0, 0.22);
 }
 
 .theme-toggle {
@@ -50,40 +94,29 @@
   transition: background var(--t-fast), color var(--t-fast);
 }
 .theme-toggle:hover { background: var(--surface-hover); color: var(--text); }
-.theme-toggle:focus-visible { outline: 2px solid var(--accent-start); outline-offset: 2px; }
+.theme-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
-/* Legacy light surfaces that do not yet use the shared palette. */
-:root[data-theme='dark'] .sidebar { background: linear-gradient(180deg, #191e27, #1c222c); }
-:root[data-theme='dark'] :is(.main-content, .page-host, .chat-page) {
-  background:
-    radial-gradient(circle at 23% 8%, rgba(55, 87, 133, 0.17), transparent 36%),
-    radial-gradient(circle at 78% 12%, rgba(117, 76, 67, 0.12), transparent 38%),
-    var(--bg);
-}
-:root[data-theme='dark'] .composer { background: var(--bg-elev); border-color: var(--border); }
-:root[data-theme='dark'] .composer:focus-within { border-color: var(--accent-start); }
-:root[data-theme='dark'] .suggestion-card { background: var(--surface); }
-:root[data-theme='dark'] :is(.btn-primary, .send-btn, .brush-tab.on) { color: var(--bg); }
-:root[data-theme='dark'] :is(.brush-chip-pipe, .brush-item-pipe) { background: var(--accent-gradient-soft); border-color: var(--border-strong); }
-:root[data-theme='dark'] .message-bubble.user { color: var(--text); border-color: var(--border); }
-:root[data-theme='dark'] .thinking-block { background: var(--accent-soft); }
-:root[data-theme='dark'] .question-card__option--selected { background: var(--accent-soft); }
-:root[data-theme='dark'] .question-card__multi { background: var(--accent-soft); border-color: var(--border-strong); }
-:root[data-theme='dark'] .question-card__custom input { background: var(--bg-elev); color: var(--text); }
-:root[data-theme='dark'] :is(.question-card__chip, .question-card__custom button, .question-card__submit, .media-check) { color: var(--bg); }
-:root[data-theme='dark'] .question-card__error { color: var(--red); }
-:root[data-theme='dark'] .ana-plats .chip { background: var(--surface); border-color: var(--border); color: var(--text-secondary); }
-:root[data-theme='dark'] .ana-plats .chip:hover { background: var(--surface-hover); border-color: var(--border-strong); }
-:root[data-theme='dark'] .ana-plats .chip.active { background: var(--accent-soft); border-color: var(--border-strong); color: var(--accent-end); }
-:root[data-theme='dark'] :is(.overlay, .drawer-overlay, .settings-overlay) { background: rgba(0, 0, 0, 0.6); }
-:root[data-theme='dark'] .settings-overlay :is(.pill.ok, .save-note) { color: var(--green); }
-:root[data-theme='dark'] .settings-overlay :is(.pill.warn, .card[data-state='busy'] .tile) { color: var(--amber); }
-:root[data-theme='dark'] .settings-overlay :is(.pill.fail, .env-error, .save-note.err, .card[data-state='fail'] .tile) { color: var(--red); }
-:root[data-theme='dark'] .settings-overlay .tag.main { color: var(--accent-end); }
-:root[data-theme='dark'] .settings-overlay :is(.prog .bar, .env-meter) { background: var(--surface-hover); }
-:root[data-theme='dark'] .settings-overlay .btn-fill { color: var(--bg); }
-:root[data-theme='dark'] .settings-overlay .btn-fill:hover:not(:disabled) { background: #b7c6ff; border-color: #b7c6ff; }
-:root[data-theme='dark'] .settings-overlay .btn-primary { color: #fff; }
+/* ---------- 例外区 ----------
+   2026-10-29：发布中心和设置面板改成走变量后，原来这一整块（遮罩底色、状态色、
+   标签色、实心按钮的悬停色）全部作废了。以后真要写例外，加在这里并注明原因。 */
+
+/* 2026-11-22：深色下的几处例外
+   - 用户气泡：浅色模式靠阴影浮起，深色下阴影看不见，改用稍亮一点的描边
+   - 状态点：深色下绿/红圆点外圈再淡一点，不发光
+   - 选中态主色字：--accent 在深底上偏暗，文字一律用更亮的 --accent-start */
+:root[data-theme='dark'] .message-bubble.user { border-color: rgba(99, 201, 207, 0.22); box-shadow: none; }
+:root[data-theme='dark'] .nav-item.active .nav-icon,
+:root[data-theme='dark'] .dash-more:hover,
+:root[data-theme='dark'] .dash-idea:hover .dash-idea-title,
+:root[data-theme='dark'] .dash-idea-go,
+:root[data-theme='dark'] .dash-trend-item:hover .dash-trend-title,
+:root[data-theme='dark'] .dash-sched:hover .dash-sched-title,
+:root[data-theme='dark'] .dash-output:hover .dash-output-name,
+:root[data-theme='dark'] .page-title svg { color: var(--accent-start); }
+:root[data-theme='dark'] .nav-item.active::before,
+:root[data-theme='dark'] .dash-card-head > span::before { background: var(--accent-start); }
+:root[data-theme='dark'] .session-item.active { box-shadow: inset 2px 0 0 var(--accent-start); }
+:root[data-theme='dark'] .btn-primary { box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35); }
 
 @media (prefers-reduced-motion: reduce) {
   .theme-toggle { transition: none; }

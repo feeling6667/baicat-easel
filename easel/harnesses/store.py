@@ -9,7 +9,8 @@ from pathlib import Path
 
 from .base import HarnessError
 
-IDS = ("api", "openclaw", "opencode", "codex", "acp")
+IDS = ("api", "openclaw", "opencode", "codex", "acp", "hermes")
+CODEX_EFFORTS = ("", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
 
 
 def read_json(path: Path) -> dict:
@@ -61,8 +62,11 @@ def settings(outputs: Path, env: dict[str, str]) -> dict:
     auto_approve = data.get("codex_auto_approve", False)
     if not isinstance(auto_approve, bool):
         raise HarnessError("Codex 自动授权设置必须为开关")
+    effort = data.get("codex_effort", "")
+    if effort not in CODEX_EFFORTS:
+        raise HarnessError("Codex 推理强度设置无效")
     return {"runtime": runtime, "models": models, "sandbox": sandbox,
-            "codex_auto_approve": auto_approve}
+            "codex_auto_approve": auto_approve, "codex_effort": effort}
 
 
 def binding_path(sessions: Path, key: str) -> Path:
@@ -75,6 +79,20 @@ def binding(sessions: Path, key: str) -> dict:
     if record and (record.get("runtime") not in IDS
                    or not isinstance(record.get("native_id"), str)):
         raise HarnessError("Agent 会话记录格式无效，不会自动重置历史")
+    return record
+
+
+def rebind(sessions: Path, key: str, runtime: str) -> dict:
+    """把一段对话改绑到另一个底座（用户换引擎/换模型时用）。
+
+    原生会话无法跨引擎续接，所以 native_id 清空，由新底座重新开一段；
+    之前的对话由调用方压成文字、在下一轮开头交给新底座。
+    与 bind() 的区别：这里刻意允许换底座，只在用户明确换模型时调用。
+    """
+    if runtime not in IDS:
+        raise HarnessError("Agent 会话绑定无效")
+    record = {"runtime": runtime, "native_id": ""}
+    write_json(binding_path(sessions, key), record)
     return record
 
 

@@ -48,18 +48,19 @@
       "所有文字都必须保持同一手写笔触，不许因为字小就变成印刷体/黑体/宋体/像素体/矢量字（这是最常见的失败）。",
       "字要长在纸上：笔画与纸纹、水彩晕染处在同一层，边缘有颜料渗透、干笔飞白与轻微毛边；不许出现浮在画面上的扁平字层、纯色平滑填字、锐利矢量边、抠图贴字感。",
       "不许叠字：每个字只出现一次，禁止重影、双影、叠印、字符重复；字与字不得相压、不得粘连（字距≥字宽 12%）；行与行不得交叠（行高≥字高 1.35 倍）；块内行与行之间至少留 0.4 个字高的空隙。",
-      "不许压画面：文字只占画面上部 ≤35%，不得压到人物、桌面、主体与关键道具上；放不下就整体缩小字号或减少字数，绝不叠压、绝不裁切、绝不换字体。",
+      "文字分两类、位置各不同：旁白（放在本页顶部，无框手写文字，占画面上部 ≤35%，不得压到人物、主体与关键道具）；对白（画成气泡，长在说话人嘴边或头侧，气泡尾巴尖端必须指向说话人张开的嘴；气泡可以伸进画面中部，但不得盖住任何人的脸、眼睛与表情，也不得压住人物手上的道具与关键动作）。放不下就整体缩小字号，绝不叠压、绝不裁切、绝不换字体。",
       "关键词只改颜色：正红 #D93A2B 只换颜色，笔触、粗细、字形必须与同一行的其余字完全一致；禁止加粗、禁止换体、禁止描边、禁止加底色块；本页关键词 2-4 个词（不超过 4 个）。",
       "字号基准链（写死，不许改）：封面标题＝画面宽度的 8%（1080px 画布约 86px）；封面短句＝封面标题的 45%；正文/收尾＝封面标题的 65%＝画面宽度的 5.2%（1080px 画布约 56px）。",
       "字号只有两种合法规则：封面＝有大小层次（第一行最大，其余行约为其 45%）；正文/收尾＝全页同一字号、逐行等高，第一行不得比其它行大；正文字号必须明显小于封面标题，是它的 65%，不许与封面标题同大。",
       "正文/收尾页不分主次：每行字符高度必须完全相等（误差≤3%），字距相等、行距相等；禁止整块里出现一个明显更大的字或一行加粗。",
       "人物始终一致（跨页锁定）：同一角色在每一页必须是同一张脸、同一发型发色、同一套衣服的款式与颜色、同一体型与年龄；禁止换装、换发型、换发色、换年龄、换性别、换画风；多人同框时每个人的设定分别固定，不得互换。",
-      "只画设定里的人：本页画面描述没提到的角色就不要出现，也不得凭空增加陌生人、路人主角或第二个孩子；人物数量按画面描述执行。"
+      "只画清单里的东西：本页画面描述提到的角色、道具、场景之外，不许新增任何人、任何道具、任何装饰（背景里的画框、架子上的杂物、地上的玩偶、花纹地毯都算新增）；人物数量、道具数量按描述执行。",
+      "文字只许原样照抄、一个都不许增减：本页给定的旁白与对白是全部文字，必须逐字照抄，不许改字、不许缩短、不许概括、不许另写，也不许出现任何其它文字（不加额外台词、不加拟声词、不加标签、不加英文、不把画面描述写进画面）；旁白不加气泡框、不加底色条、不加描边；对白必须套气泡，气泡画在说话人旁边、尾巴尖端指向说话人张开的嘴。"
     ],
     "shared_rules": {
       "emphasis_color": "关键词填正红 #D93A2B（只换色不换字形），每页 2-4 个词（不超过 4 个），其余字保持墨黑",
-      "zh_correctness": "中文必须逐字正确、无错别字、无缺笔、无多余笔画；标点用中文全角；标题一行排完，超长则按字数自适应缩小字号而不是换行溢出",
-      "auto_fit_note": "封面：标题为画面宽 8%、短句约其 45%；正文/收尾：全页统一字号、逐字同大，字号＝封面标题的 65%（画面宽 5.2%），绝不与封面标题同大。统一字号按本页字数自适应（单行占宽≤78%，正文范围画面宽 4.5%~6.5%）",
+      "zh_correctness": "中文逐字正确、无错别字、无缺笔；标点用中文全角；每行完整放下，放不下整块缩字号，禁止换行溢出。",
+      "auto_fit_note": "封面：标题画面宽 8%、短句其 45%；正文/收尾：全页统一字号＝封面标题的 65%（画面宽 5.2%），放不下整块缩，范围 4.5%~6.5%。",
       "zh_style_forbidden": [
         "印刷体/宋体/黑体/等线等机打字体",
         "花体/连笔草书/艺术变形字",
@@ -68,7 +69,10 @@
         "重影字、双影字、叠印字、字压字",
         "英文或拼音代替中文"
       ],
-      "generated_note": "字体字形由模型在同一次生成中直接画进画面，不做任何后期贴字/叠字处理"
+      "generated_note": "字体字形由模型在同一次生成中直接画进画面，不做任何后期贴字/叠字处理",
+      "narration_note": "旁白：本页顶部无框手写文字，逐字照抄给定原文，一个字不改；不加气泡框、不加底色条、不加描边；字号同正文（封面标题的 65%）。",
+      "dialogue_note": "对白：气泡内的字。气泡贴着说话人，尾巴尖端指向说话人的嘴；气泡内文字与旁白同一支笔、同一手写体；气泡里只放给定台词，多一个字都不许。",
+      "layout_slot": "【排版】无大标题、不分主次，全文一个字号，每行字符高度完全相等（误差≤3%），字距行距相等。"
     },
     "cover": {
       "font_name": "手写马克笔粗楷体",
@@ -85,12 +89,12 @@
       "font_name": "乐米蜡笔体（LemiLaBiTi）",
       "zh_heading": "乐米蜡笔体式儿童蜡笔手写体：笔画圆润厚实、粗细不匀、边缘带蜡笔毛感、字形略歪斜不工整、字距宽松；无衬线、无楷体毛笔的顿笔与飞白、不做字形几何化处理",
       "zh_heading_color": "墨黑 #1F1B16（不是纯黑），带蜡笔涂画的轻微颗粒感",
-      "zh_subline": "本页任意两行的字符高度、笔画粗细、字距都必须一致（同一支笔、同一个字号写完整页）",
+      "zh_subline": "正文/收尾页没有小字层级：旁白与对白气泡用同一支笔、同一字号、同一笔触，全页文字必须一致，逐字同大，不许有任何一行比别的行大，也不许缩成小字。",
       "zh_emphasis": "关键词填正红 #D93A2B（只换色不换字形），本页 2-4 个词（不超过 4 个），其余字保持墨黑",
-      "zh_auto_fit": "全页统一字号按总字数自适应：基准为封面标题的 65%（画面宽 5.2%），行多或字多就整体缩小、字少就整体放大（按行数自适应，单行占宽不超过画面 78%，字号不得超出画面宽 4.5%~6.5%）；任何情况下各行仍保持同一字号，且始终明显小于封面标题",
+      "zh_auto_fit": "字号自适应：放不下就整块一起缩小、字少就一起放大（单行占宽≤画面 78%，字号不超出画面宽 4.5%~6.5%）；缩小放大是整页等比，各行始终同一字号。",
       "en_heading": "hand-written children's crayon lettering — the look of the free Chinese font LemiLaBiTi (乐米蜡笔体): rounded chunky handwritten strokes, slightly uneven and wobbly, soft waxy crayon edges, playful childlike handwriting, generous letter spacing, no serifs, no kaiti/brush-calligraphy flicks, no typeface-perfect geometry",
       "en_subline": "the SAME childlike crayon lettering, only scaled down to about 45% of the title size — identical waxy edges and wobble, never a printed or UI typeface",
-      "zh_layout": "本页所有文字是一个整体，不分标题、不分主次：全文只用一种字号，每行字符高度必须完全相等（误差≤3%），字距相等、行距相等；第一行不得比后面任何一行大，也不得整块里出现一个大字。目标字符高度＝封面标题字号的 65%＝画面宽度的 5.2%（1080px 画布约 56px）——比封面标题明显小一号，绝不许与封面标题同大；按行数自动微调但各行一起变，不许只放大某一行。",
+      "zh_layout": "本页所有文字是一个整体，不分标题、不分主次：全文只用一种字号，每行字符高度必须完全相等（误差≤3%），第一行不得比后面任何一行大。目标字符高度＝封面标题字号的 65%＝画面宽度的 5.2%（1080px 画布约 56px），绝不许与封面标题同大。",
       "en_layout": "No size hierarchy on content pages: title and sub-lines share ONE uniform size, weight and letter spacing; no oversized headline, no drop cap, no bold-vs-regular contrast, every character the same size",
       "zh_correctness": "中文逐字正确、无错别字、无缺笔、无多余笔画；标点用中文全角；每行都要完整放下，放不下就整块一起缩小字号，禁止只缩某一行或换行溢出"
     }
@@ -128,14 +132,35 @@
     "水印、logo、签名、二维码",
     "暗色背景、霓虹光效、赛博朋克",
     "人物换装、换发型、换发色、换年龄、跨页长相不一致",
-    "凭空多出陌生人或第二个主角、人物数量与描述不符"
+    "凭空多出陌生人或第二个主角、人物数量与描述不符",
+    "低胸暴露衣着、胸部裸露、超短裙走光、擦边性感姿势"
   ],
-  "prompt_template_zh": "风格：童趣手绘绘本插画（铅笔速写松线 + 透明水彩晕染）。风格基调以所附参考图为准，不指名任何艺术家。核心风格特征：{traits}。【本页字体（写死，不得更换；由你直接画进图里，不做后期贴字）】{typography}。{characters}主题/画面：{page_visual}。主题色：{theme_color}。画面文字：{page_text}。【禁止出现】{negative}。画幅：3:4 竖版，1080x1440。",
-  "prompt_template_en": "Style: playful childlike hand-drawn storybook illustration; loose pencil sketch lines with transparent watercolor washes. Match the attached reference image for style only. Key traits: {traits}. [LOCKED TYPOGRAPHY FOR THIS PAGE - lettering is drawn by you directly in the image in the same generation pass, never post-composited] {typography}. {characters}Scene: {page_visual}. Theme colors: {theme_color}. On-image text: {page_text}. [NEGATIVE] {negative}. Aspect ratio 3:4 vertical, 1080x1440.",
+  "prompt_template_zh": "{page_text}【第二步·画画面】风格：童趣手绘绘本插画（铅笔速写松线 + 透明水彩晕染），风格基调以所附参考图为准，不指名任何艺术家。核心风格特征：{traits}。{characters}主题/画面：{page_visual}。主题色：{theme_color}。{typography}【禁止出现】{negative}。画幅：3:4 竖版，1080x1440。",
+  "prompt_template_en": "【STEP 1 — LOCK THE TEXT】{page_text}\n【STEP 2 — THEN DRAW】Style: playful childlike pencil sketch linework with transparent watercolour washes; the attached reference image anchors the style; do not name any artist. Key traits: {traits}. {characters}Subject: {page_visual}. Accent colour: {theme_color}. {typography} Forbidden: {negative}. Canvas: 3:4 portrait, 1080x1440.",
   "ref_isolation_instruction": "所附图片仅用于参考画风。只提取参考图的风格特征，例如线条、笔触、媒介、材质、色彩倾向和整体视觉语言；不要使用、复制或延续参考图中的任何主体、人物、动物、服装、道具、动作、姿态、场景、背景、构图、布局、文字或故事。最终画面内容完全以用户提供的主题为准。",
   "canvas": {
     "ratio": "3:4",
     "width": 1080,
     "height": 1440
-  }
+  },
+  "tone_profiles": {
+    "colored_pencil": {
+      "desc": "复古彩铅·低饱和冷暖渐变（情绪向绘本）",
+      "traits": [
+        "彩色铅笔手绘质感，可见铅笔排线、笔触方向与纸面颗粒打底",
+        "低饱和配色，暖灰与冷灰过渡，整个画面像蒙了一层薄薄的时间感",
+        "冷暖渐变分区（冷调区偏灰蓝，暖调区偏杏黄），同屏内自然过渡",
+        "大面积留白，画面透气，主体居中或偏侧，不塞满",
+        "人物比例写实、轮廓柔和不夸张，表情克制、靠小动作说话（抠衣角、低头、僵住）",
+        "光影用铅笔斜线晕染表达，不画硬边阴影与高光点，安静的回忆感"
+      ],
+      "negative": [
+        "高饱和荧光色、插画卡通大眼萌化",
+        "厚涂油画/丙烯笔触、3D渲染、照片写实",
+        "满铺背景杂物、繁复花纹",
+        "夸张变形、漫画分格框、对话框以外再加装饰线"
+      ]
+    }
+  },
+  "default_tone": "colored_pencil"
 }

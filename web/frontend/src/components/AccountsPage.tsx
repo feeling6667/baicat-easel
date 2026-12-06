@@ -6,6 +6,7 @@ import {
 } from '../lib/api';
 import type { AccountItem, AccountWhoami } from '../lib/api';
 import { getWhoamiCache, setWhoamiCache, verifyStale } from '../lib/whoami';
+import { IconRefresh } from './icons';
 
 type QRState = {
   platform: string;
@@ -16,12 +17,17 @@ type QRState = {
   qrTs?: number;       // 二维码文件 mtime，作 img 缓存键：码刷新一次就变，避免看到过期旧码
 };
 
+// 加载账号状态失败后的自动重试退避：手机隧道/代理刚唤醒那几秒请求容易先失败一次，
+// 这个窗口通常几秒到十几秒就过去，不值得让用户手动点刷新才能恢复。
+const RETRY_DELAYS_MS = [2000, 6000, 15000];
+
 const STATE_LABEL: Record<string, string> = {
   starting: '启动中…',
   qr_ready: '请扫码',
   scanned: '扫码成功',
   sms_required: '需短信验证',
   verifying: '验证中…',
+  window_login: '请在浏览器窗口登录',
   success: '登录成功 ✅',
   expired: '二维码已过期',
   error: '登录出错',
@@ -63,10 +69,17 @@ export default function AccountsPage() {
   const qrPlatformRef = useRef('');   // 当前登录中的平台，供 submitSms 稳定引用
   const whoamiRequests = useRef<Record<string, number>>({});
   const qrRequest = useRef(0);
+  // 手机走隧道/远程代理访问时，刚唤醒那几秒请求容易先失败一次，用退避重试自愈，
+  // 不必靠用户手动点「刷新」或切前后台触发 focus 事件。
+  const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const retryCountRef = useRef(0);
 
   useEffect(() => {
     aliveRef.current = true;
-    return () => { aliveRef.current = false; qrRequest.current += 1; };
+    return () => {
+      aliveRef.current = false; qrRequest.current += 1;
+      if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
+    };
   }, []);
 
   // 真校验某平台登录态 + 拉昵称/头像（后端起浏览器，数秒）；手动「校验账号」或登录成功后调
@@ -98,11 +111,12 @@ export default function AccountsPage() {
 
   // 打开页面：拉「快」状态（读 status.json，不起浏览器），随后后台自愈——对缓存缺失/过期的
   // 浏览器平台逐个真校验（whoami），结果到了刷新 UI，并令陈旧的假阴性缓存被真值覆盖。
-  const load = useCallback(() => {
-    setErr('');
+  const fetchOnce = useCallback(() => {
     fetchAccounts()
       .then((list) => {
         if (!aliveRef.current) return;
+        retryCountRef.current = 0;
+        setErr('');
         setAccounts(list);
         const targets = list
           .filter((a) => a.supported && a.backend !== 'biliup')
@@ -127,8 +141,25 @@ export default function AccountsPage() {
           },
         });
       })
-      .catch(() => setErr('加载账号状态失败'));
+      .catch(() => {
+        if (!aliveRef.current) return;
+        setErr('加载账号状态失败');
+        // 退避重试几次（覆盖隧道/代理刚唤醒的那几秒到十几秒），命中后上面 then 会自己清掉
+        // 这条错误提示；重试次数用完还不行，就留着错误提示，等用户点上面的「刷新」。
+        if (retryCountRef.current < RETRY_DELAYS_MS.length) {
+          const delay = RETRY_DELAYS_MS[retryCountRef.current];
+          retryCountRef.current += 1;
+          retryTimerRef.current = setTimeout(() => { if (aliveRef.current) fetchOnce(); }, delay);
+        }
+      });
   }, []);
+
+  const load = useCallback(() => {
+    if (retryTimerRef.current) { clearTimeout(retryTimerRef.current); retryTimerRef.current = null; }
+    retryCountRef.current = 0;
+    setErr('');
+    fetchOnce();
+  }, [fetchOnce]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -390,16 +421,14 @@ export default function AccountsPage() {
 
   return (
     <div className="accounts-page">
-      <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 12 }}>
+      <div className="page-head">
         <div>
-          <h1 className="page-title">账号登录 Accounts</h1>
-          <p className="page-subtitle">
-            用手机 App 扫码登录，登录态本地持久化，之后发布免登。<br />
-            ⚠️ 平台可能对机房/代理 IP 判风险导致二维码弹不出，需干净/家宽 IP，或在正常网络登录后拷贝登录态目录。
-          </p>
+          <h1 className="page-title">账号登录</h1>
+          <p className="page-subtitle">管理平台账号及登录状态。</p>
         </div>
-        <button className="btn btn-sm" onClick={load}>⟳ 刷新</button>
+        <button className="btn btn-sm" onClick={load}><IconRefresh size={14} /> 刷新</button>
       </div>
+      <div className="accounts-notice">按平台通过扫码或浏览器窗口登录，登录状态保存在本地。若登录页面无法显示，请检查网络或代理环境。</div>
 
       {err && <div style={{ color: 'var(--red)', fontSize: 13, marginTop: 12 }}>{err}</div>}
       {terminalMsg && (
@@ -465,7 +494,9 @@ export default function AccountsPage() {
             <div style={{ fontSize: 13, marginBottom: 14,
               color: qr.state === 'success' ? 'var(--green)'
                 : ['error', 'expired'].includes(qr.state) ? 'var(--red)' : 'var(--text-secondary)' }}>
-              {STATE_LABEL[qr.state] || qr.state}{qr.message ? ` — ${qr.message}` : ''}
+              {/* 窗口登录（X）没有二维码，expired 表示「窗口登录超时」而非「二维码过期」 */}
+              {(qr.state === 'expired' && !qr.qr ? '登录超时/未完成' : STATE_LABEL[qr.state]) || qr.state}
+              {qr.message ? ` — ${qr.message}` : ''}
             </div>
             {qr.state === 'sms_required' ? (
               <div style={{ padding: '6px 4px 2px' }}>
@@ -496,6 +527,10 @@ export default function AccountsPage() {
               </div>
             ) : qr.state === 'verifying' ? (
               <div className="loading" style={{ padding: 40 }}><div className="spinner" />正在验证验证码，登录中…</div>
+            ) : qr.state === 'window_login' ? (
+              // 无扫码平台（X）：本机弹有头浏览器窗口，用户在窗口里手动登录
+              <div className="loading" style={{ padding: 40 }}><div className="spinner" />
+                {qr.message || '请在弹出的浏览器窗口中完成登录'}</div>
             ) : qr.state === 'success' ? (
               <div style={{ fontSize: 48, padding: 40 }}>✅</div>
             ) : ['error', 'expired'].includes(qr.state) ? (

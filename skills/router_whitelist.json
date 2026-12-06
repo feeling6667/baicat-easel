@@ -1,0 +1,379 @@
+{
+  "_comment": "图文故事 × 文案的路由分档表。按「能不能帮上图文故事」分档，不按平台分——技能名里的「小红书」只是它的来历，不是使用限制。注意：它只决定同分时谁排前面、谁排后面，**不决定谁能被选到**——库里每个技能都会参与路由（2026-10-30 改），新增技能不用来这里登记；想让它更早被选中再往 core 里加，或者往 aliases 补几种用户说法。 aliases 于 2026-10-31 按真实口语补了一批（scratch/router_bench.py 回归验证）。",
+  "preset": "图文故事与文案",
+  "core": [
+    "baicatcha",
+    "skill-douyin-upload",
+    "skill-carousel-planner",
+    "copywriting",
+    "text-polisher",
+    "dbs-title-cover-intro",
+    "skill-hook-generator",
+    "skill-quality-gate",
+    "skill-persona-check",
+    "ai-image-gen",
+    "image-editing",
+    "card-xiaohongshu"
+  ],
+  "extended": [
+    "skill-cross-platform-publish",
+    "skill-aidso-douyin",
+    "xhs-note-creator",
+    "skill-xhs-publisher",
+    "card-design",
+    "skill-content-repurposing",
+    "text-condenser",
+    "style-transfer",
+    "post-formatter",
+    "video-to-article",
+    "dbs-ai-check",
+    "dbs-resonate",
+    "skill-seo-quality"
+  ],
+  "closing": [
+    "dbs-content-risk-check",
+    "skill-publish-checklist",
+    "skill-post-scorer",
+    "skill-content-postmortem"
+  ],
+  "background": [
+    "dbs-video-extract",
+    "skill-my-account",
+    "skill-douyin-data",
+    "skill-profile-manager",
+    "skill-voice-builder",
+    "skill-audience-profiler"
+  ],
+  "aliases": {
+    "baicatcha": [
+      "抖音图文故事",
+      "抖音图文",
+      "图文故事",
+      "绘本故事",
+      "手绘图文",
+      "爆款改图文",
+      "故事卡片",
+      "小红书图文故事",
+      "彩铅",
+      "连环画",
+      "分镜",
+      "分镜脚本",
+      "把故事画出来",
+      "改成图文",
+      "做成图文",
+      "这条改成图文",
+      "爆款改成图文"
+    ],
+    "skill-douyin-upload": [
+      "发抖音",
+      "发布抖音",
+      "上传抖音",
+      "抖音发布",
+      "抖音扫码登录",
+      "发布出去",
+      "发出去",
+      "上传到抖音",
+      "发到抖音",
+      "发到抖音上",
+      "发抖音上去",
+      "传到抖音"
+    ],
+    "skill-cross-platform-publish": [
+      "一稿多发",
+      "多平台",
+      "全平台发",
+      "同时发"
+    ],
+    "skill-aidso-douyin": [
+      "低粉爆款",
+      "选题榜",
+      "爆款榜",
+      "抖音选题",
+      "小号上爆",
+      "什么题在小号",
+      "选题参考",
+      "爆款选题"
+    ],
+    "skill-carousel-planner": [
+      "轮播",
+      "分页",
+      "每页写什么",
+      "图集结构",
+      "九宫格怎么排"
+    ],
+    "copywriting": [
+      "种草文案",
+      "卖点文案",
+      "商品文案",
+      "种草",
+      "详情页",
+      "广告文案",
+      "促销文案",
+      "广告语",
+      "配文",
+      "写文案",
+      "正文怎么写",
+      "改文案",
+      "文案改",
+      "卖货",
+      "卖货文案",
+      "带货",
+      "卖东西",
+      "转化文案"
+    ],
+    "text-polisher": [
+      "润色",
+      "帮我改一下",
+      "太像AI",
+      "AI味",
+      "打磨"
+    ],
+    "dbs-title-cover-intro": [
+      "标题",
+      "起标题",
+      "改标题",
+      "封面字",
+      "封面文案",
+      "开头",
+      "抖音标题",
+      "标题公式",
+      "标题怎么写",
+      "标题没点击",
+      "小红书标题",
+      "爆款标题",
+      "没点击",
+      "点击率低",
+      "标题不够抓人"
+    ],
+    "skill-hook-generator": [
+      "钩子",
+      "开头抓不住",
+      "前三秒",
+      "怎么开头",
+      "完播"
+    ],
+    "skill-quality-gate": [
+      "能发吗",
+      "可以发吗",
+      "能不能发",
+      "质量检查",
+      "审核一下",
+      "检查合规",
+      "质量够不够",
+      "全面检查",
+      "做个检查",
+      "整体检查",
+      "把关一下"
+    ],
+    "skill-persona-check": [
+      "人设",
+      "像不像我",
+      "一致性",
+      "跑偏"
+    ],
+    "ai-image-gen": [
+      "生一张",
+      "生成一张",
+      "封面图",
+      "生图",
+      "画一张",
+      "配图",
+      "生成图片"
+    ],
+    "image-editing": [
+      "裁成",
+      "裁剪",
+      "裁切",
+      "压缩",
+      "改尺寸",
+      "改大小",
+      "加水印",
+      "图片太大",
+      "图太大",
+      "尺寸不对",
+      "压小",
+      "改小"
+    ],
+    "card-xiaohongshu": [
+      "知识卡",
+      "卡片组",
+      "竖版卡片",
+      "做成卡片",
+      "图文卡片",
+      "几张卡片",
+      "生成卡片",
+      "卡片图"
+    ],
+    "skill-xhs-publisher": [
+      "发到小红书",
+      "发小红书"
+    ],
+    "xhs-note-creator": [
+      "图文笔记",
+      "笔记"
+    ],
+    "card-design": [
+      "卡片难看",
+      "排版",
+      "配色",
+      "视觉"
+    ],
+    "skill-content-repurposing": [
+      "改编",
+      "改写成文案"
+    ],
+    "text-condenser": [
+      "压字数",
+      "缩短",
+      "摘要",
+      "提炼重点",
+      "压缩成短",
+      "短版",
+      "缩写成",
+      "压缩到",
+      "精简到",
+      "字数太多",
+      "超字数",
+      "缩到"
+    ],
+    "style-transfer": [
+      "换成",
+      "改成口语",
+      "风格迁移",
+      "搞笑一点",
+      "口语一点",
+      "写得口语",
+      "风格改一下"
+    ],
+    "post-formatter": [
+      "AIDA",
+      "PAS",
+      "框架",
+      "结构化",
+      "按框架",
+      "用什么结构"
+    ],
+    "video-to-article": [
+      "视频转图文",
+      "扒文案",
+      "口播转文章",
+      "扒成图文",
+      "视频扒成图文"
+    ],
+    "dbs-ai-check": [
+      "AI检测",
+      "机器写的",
+      "有没有AI味",
+      "太像AI写的",
+      "像AI写的",
+      "是不是AI写的",
+      "AI写的"
+    ],
+    "dbs-resonate": [
+      "没感觉",
+      "不打动人",
+      "共鸣",
+      "没人点赞",
+      "哪里不对",
+      "看看哪里不对",
+      "读着没劲"
+    ],
+    "skill-seo-quality": [
+      "关键词",
+      "搜索流量",
+      "能被搜到"
+    ],
+    "dbs-content-risk-check": [
+      "风险",
+      "违规",
+      "敏感"
+    ],
+    "skill-publish-checklist": [
+      "发布前检查",
+      "清单",
+      "漏没漏"
+    ],
+    "skill-post-scorer": [
+      "能火吗",
+      "打分",
+      "评分",
+      "草稿评估",
+      "没人看",
+      "能爆吗",
+      "有没有戏"
+    ],
+    "skill-content-postmortem": [
+      "复盘",
+      "为什么爆",
+      "为什么扑",
+      "为什么没人看",
+      "扑了",
+      "数据差"
+    ],
+    "skill-xhs-analyzer": [
+      "爆款分析",
+      "限流"
+    ],
+    "skill-my-account": [
+      "我的账号",
+      "我的号",
+      "粉丝",
+      "多少粉",
+      "我发了什么",
+      "抖音粉丝",
+      "我的抖音",
+      "最近数据",
+      "数据怎么样",
+      "播放量",
+      "多少播放",
+      "涨粉"
+    ],
+    "skill-douyin-data": [
+      "抖音数据",
+      "抖号",
+      "抓抖音",
+      "作品评论",
+      "这条视频的评论",
+      "抖音作品",
+      "评论都说了啥",
+      "这个号的评论",
+      "抓评论",
+      "评论区内容",
+      "这条的评论"
+    ],
+    "skill-profile-manager": [
+      "画像",
+      "人设档案"
+    ],
+    "skill-voice-builder": [
+      "我的语气",
+      "写作风格",
+      "声音画像"
+    ],
+    "skill-audience-profiler": [
+      "受众",
+      "粉丝画像",
+      "谁在看我"
+    ],
+    "skill-content-calendar": [
+      "选题排期",
+      "内容排期",
+      "发布排期",
+      "排期表"
+    ],
+    "dbs-video-extract": [
+      "爆款拆解",
+      "拆解视频",
+      "视频拆解",
+      "提取口播",
+      "提取文字稿",
+      "视频转文字",
+      "抖音链接",
+      "v.douyin.com"
+    ]
+  },
+  "skip": [
+    "skill-xhs-analyzer"
+  ],
+  "_skip_note": "本机装不上、不参与路由的技能。skill-xhs-analyzer 的 frontmatter name 必须是 redbook（clawhub 安装键），且需 macOS + redbook 二进制，Windows 上 eligible=false。"
+}

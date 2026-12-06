@@ -1,6 +1,6 @@
 ---
 name: baicatcha
-description: 图文故事生产全链路（FB-060 绘本水彩，风格与字体已写死）。当用户说「生成图文故事 / 做一篇图文故事 / 手绘图文 / 爆款改图文 / 转 FB-060 绘本风 / 复刻这条爆款」，或发来视频链接、粘贴爆款文案、只给一个热点标题要求做成图文故事时触发。走 输入归一化 → 爆点拆解 → 复刻改写 → 拆页分镜 → 生图 → 小红书文案 → 进发布队列；人物跨页一致，封面手写马克笔粗楷体、正文乐米蜡笔体、关键词正红。
+description: 图文故事生产全链路（FB-060 绘本水彩，风格与字体已写死），默认产出抖音图文故事。当用户说「生成图文故事 / 做一篇图文故事 / 抖音图文 / 抖音图文故事 / 手绘图文 / 爆款改图文 / 转 FB-060 绘本风 / 复刻这条爆款」，或发来视频链接、粘贴爆款文案、只给一个热点标题要求做成图文故事时触发。走 输入归一化 → 爆点拆解 → 复刻改写 → 拆页分镜 → 生图 → 抖音图文配文（可切小红书）→ 进发布队列；人物跨页一致，封面手写马克笔粗楷体、正文乐米蜡笔体、关键词正红。
 layer: produce
 ---
 
@@ -62,21 +62,14 @@ layer: produce
 
 - 产物目录 `outputs/viral-<yyyymmdd-hhmm>/`，由 `ingest` 创建并把路径打印在最后一行；后续每步都用这个 `<DIR>`。
 - **页数与字数不设上限**：按内容需要拆页、写多长都行；唯一约束是**长文案不进图**（正文只进 copy.md，图内只放标题与短句）。
-- **复刻结构、内容全重写**：钩子→铺垫→展开→金句→收尾，节奏位一一对应，表达必须与原文不同。
+- **素材决定结构**：先找动作、选择和结果，再决定页数、视角与停笔处。不补金句、号召或互动问句。
 - 状态机 `ingested→ready→storyboarded→generated→copied→enqueued→done` 写进 `manifest.json`，失败按该步降级，不跳步重跑。
-- **一轮跑完不中途停**：用户显式触发即视为已知情本次按页数发起的全部生图与「进发布队列（draft）」。
+- **一轮跑完不中途停**：普通触发不是付费授权；不逐页审核，只生成草稿，绝不发布。
 - LLM 创作的 JSON 先写 `<DIR>/work/`，再由脚本校验落盘；报错会指出改哪里，改完重跑同一命令。
 
-## 第 0 步 · 环境自检
+## 第 0 步 · 离线核对
 
-```powershell
-.venv\Scripts\python.exe skills/builtin/baicatcha/scripts/viral_pipeline.py check_env
-```
-
-看三行：`[set]` 的 IMG_BASE_URL / IMG_MODEL / IMG_API_KEY（生图必备），以及 **`生图端点可达`**。
-
-- 缺 IMG 三项 → 提示用户去设置页配生图 API，不硬跑。
-- `生图端点可达: DOWN` → **shim 没起来，不要去点生图**。先运行 `banana-shim\start-guard.cmd`（或 `start-shim.cmd`），再跑一次 check_env 看到 `ok` 才继续。
+使用 `style` 核对本地资产，不探测网络或读取凭据。
 
 ## 第 1 步 · 输入归一化（三路自动识别）
 
@@ -89,99 +82,96 @@ layer: produce
 
 url 分支失败（下载/转写/超时，退出码 3）→ 告知"解析失败，请直接粘贴口播文案"，不要卡住重试。
 
-## 第 2+3+4 步 · 拆解 → 改写 → 分镜（你创作，脚本校验）
+## 第 1.5 步（可选）· 多模型并发比稿（同一素材多个模型同台出稿）
 
-读 `<DIR>/source.txt`，写 `<DIR>/work/storyboard.json`：
+当用户说「多模型比稿 / 同时用几个模型写 / 赛马挑稿」时，直接调并发脚本 `arena.py`（直连本机 Magpie，自动给每个模型分配不同结构标签并跑完双闸门体检，不花钱生图）：
+
+```powershell
+# 1) 并发出稿（默认 5 模型：GLM-5.4 / 豆包 / Qwen4-Max / DeepSeek-V4.1 / AGY-Gemini-4-Neon；可用 --models m1,m2,... 覆盖）
+.venv\Scripts\python.exe skills/builtin/baicatcha/scripts/arena.py run --dir "<DIR>"
+
+# 2) 把 <DIR>/arena/compare.md 对比表和各版摘要展示给用户，等用户挑中第 N 份后执行采纳：
+.venv\Scripts\python.exe skills/builtin/baicatcha/scripts/arena.py pick --dir "<DIR>" --index <N>
+```
+
+`pick` 会把选中的方案写入 `<DIR>/work/storyboard.json` + `<DIR>/work/copy.json` 并走完双闸门落盘，之后直接跳到第 5 步生图与第 7 步入队即可。
+
+## 第 2+3+4 步 · 拆解 → 整篇故事稿 → 切页分镜（你创作，脚本校验）
+
+读 `<DIR>/source.txt`，先对照 `references/story-examples.md`（5 种味型 + 3 种开头）判断这篇素材属于哪种味型：
+1. **先写顺整篇故事**：在脑中或草稿里先把素材一口气写成一篇 **300–500 字、有头有尾、有心理过渡的大白话连贯故事**，忠于原素材结局，不瞎编假反转或强行治愈。
+2. **再按节奏切页**：把写顺的整篇故事切成 12–20 页，写入 `<DIR>/work/storyboard.json`：
 
 ```json
 {
   "topic": "一句话主题",
+  "structure_tag": "V1-V6 之一（见 profiles/图文故事/anti-template.md 第二节，六选一，连续两篇不许同一种）",
   "source_summary": "原文 50 字内摘要；topic 分支写主题本身",
-  "analysis": {"hook": "", "conflict": "", "density": "", "golden": "", "cta": ""},
-  "rewrite": {"hook": "", "buildup": "", "expand": "", "golden": "", "cta": ""},
+  "analysis": {"素材依据": "视频用真实时间码；无时间码用出处片段，主题注明来自题面"},
+  "rewrite": {"本篇选择": "选定哪种味型与开头，哪处动作改变了局面，最后停在哪个真实细节"},
   "characters": [{"name": "", "role": "", "look_zh": "", "look_en": ""}],
   "theme_color": "米白纸底 + 明黄/正红小面积重色（可省）",
   "pages": [
     {"kind": "cover", "cast": ["角色名"], "title": "页标题（字数不限）",
      "lines": ["短句（字数与条数不限）"], "visual_zh": "童趣具体化画面", "visual_en": "english scene",
+     "narration": "旁白：1-3 句连贯大白话（10-35 字），像真人讲故事自然衔接上一页与下一页",
+     "dialogues": [{"speaker": "角色名", "text": "这个角色说的话"}],
      "theme_color": "#FFFDF8"}
   ]
 }
 ```
 
-- `pages` 页数不限（1 页也能跑）：第 1 页 cover，中间 content，最后 cta；节奏位对应 rewrite 五段。
-- topic 分支：analysis 填「主题→爆款结构生成」的设计说明，不编造假原文。
+- `pages` 页数不限（1 页也能跑）：首张默认 cover，其余默认 content；旧 cta 仍可用。按素材断页，analysis/rewrite 的键名与数量不限。
+- `narration`（旁白）与 `dialogues`（对白）**一旦写定，就是图上要印的字**：生图提示词会把它们逐字照抄进画面，一个字都不许改、不许缩写、不许概括。
+- 旁白**内容本身**服从 `profiles/图文故事/preferences.md`「先写顺整篇故事，再用大白话连贯分镜」与 `references/story-examples.md`：P1 封面旁白控制在 25–35 字以内；每页大白话自然衔接；**人物开口说的话一律只进 `dialogues` 嘴边气泡框，顶部 `narration` 绝不重复写引号台词**。
+- 写完脚本会自动过两道机械闸门（挡在生图花钱之前）：
+  1. 潜台词/查重闸门（`copy_gate`）：一句话主题（<120 字）严查复读（34%/8字）；完整长故事（≥120 字）自动放宽（68%/14字），只拦整句照抄，不再误杀正常大白话；确实要放行加 `--allow-repeat`。
+  2. 结构与套路闸门（`structure_gate`）：核对 `structure_tag`（必填 V1-V6，自动写入 `manifest.json`，最近 2 篇不许重复），同时扫描所有分镜页面的画面/旁白/对白是否踩治愈套路黑名单（如“抱抱小时候”“重养”“和解”等），命中直接退出码 2 拦下；AI 绝不擅自跳过，仅当用户明确点名放行（如真实和解故事或续跑旧稿）时才允许传 `--skip-structure-gate`。
+- 出图时：旁白画在页面顶部、无气泡框；对白画成气泡，长在 `speaker` 嘴边，气泡尾巴指向他张开的嘴。两个字段都缺时，才退回 `title`+`lines` 的旧整块排法。
+- topic 分支：区分题面事实与创作设定，不编造假原文。
 
 ```powershell
 .venv\Scripts\python.exe skills/builtin/baicatcha/scripts/viral_pipeline.py storyboard --dir "<DIR>" --json "<DIR>/work/storyboard.json"
 ```
 
-产出 `storyboard.md`（拆解表 + 复刻对照 + 分镜表 + 人物锁表）与 `pages.json`。
+产出 `storyboard.md`（素材依据 + 本篇选择 + 分镜表 + 人物锁表）与 `pages.json`。
 
 ## 第 5 步 · 生图（3:4 / 1080x1440）
 
-生图有三条路，按需选一条；**三者的提示词逐字相同**（同走 `_build_prompt`），只是出图通道不同。
+`storyboard` 和 `gen_pages` 自动比较同目录最近五篇故事的依据与收尾，结果在 `manifest.json` 的 `recent_story_review`。创作时也读这些故事的分镜，比较转折、收尾动作及叙述方式。相似来自素材就保留；不同素材却套用同一收尾，就依据本篇已经发生的动作自动改稿并重跑，不让用户逐步审核。不要通过改标点或换同义词来过检查。
 
-### 方案一 · 本地 shim（默认，免费额度）
+本工作台已按用户要求设定：**生图默认直接走 API（`--via api`，读取项目根 `.env` 里的 `IMG_BASE_URL` / `IMG_MODEL` / `IMG_API_KEY`）**。用户挑完稿并明确要求生图后，直接执行 `gen_pages --dir "<DIR>" --via api`（不传 `--via` 也默认走 `api`），不再反复询问是否走本地 `shim` 或要求另配 `IMG_RELAY_*`。`offline` 仅供用户点名的试稿，不算已出图片。正常任务须实际检查图片后交付草稿，不自动公开发布。
 
-```powershell
-.venv\Scripts\python.exe skills/builtin/baicatcha/scripts/viral_pipeline.py gen_pages --dir "<DIR>"
-```
+## 第 6 步 · 配文（默认抖音图文）
 
-走 `banana-shim` 浏览器自动化。跑之前 `check_env` 必须是 `生图端点可达: ok`。
+默认平台是**抖音图文**；要发小红书才显式传 `--platform xiaohongshu`。两个平台的图片规格一样（1080×1440，3:4），只有配文上限不同：
 
-### 方案二 · 中转 API（`--via relay`）
+| 平台 | 标题 | 话题 | 说明 |
+|---|---|---|---|
+| douyin（默认） | ≤30 字 | ≤5 个 | 超了只警告、不拦；发抖音时脚本是硬限 |
+| xiaohongshu | ≤20 字 | ≤10 个 | 同上 |
 
-```powershell
-.venv\Scripts\python.exe skills/builtin/baicatcha/scripts/viral_pipeline.py gen_pages --dir "<DIR>" --via relay
-```
-
-读三个独立配置键，**不占用 shim 的 IMG_***，两条通道可以随时切：
-
-```
-IMG_RELAY_BASE_URL=https://<中转域名>/v1
-IMG_RELAY_MODEL=<中转上的图模型名>
-IMG_RELAY_API_KEY=<中转 key>
-```
-
-缺任一键直接报错并打印该填什么，**不会偷偷回退到 shim**——回退会让人以为中转通了。
-
-### 方案三 · 逐页出提示词（一张一张发）
+写 `<DIR>/work/copy.json`（title 必须带 1-2 个 emoji + 不超平台上限；正文两平台都 ≤1000 字，建议 300-600、分短段，不强加互动问句）：
 
 ```powershell
-.venv\Scripts\python.exe skills/builtin/baicatcha/scripts/viral_pipeline.py prompt --dir "<DIR>" --page 1
+.venv\Scripts\python.exe skills/builtin/baicatcha/scripts/viral_pipeline.py copy --dir "<DIR>" --json "<DIR>/work/copy.json" --platform douyin
 ```
 
-一次只出**一页**的完整提示词，不调接口、不落图。用户说「继续」再出下一页（脚本会提示下一句该发什么）。提示词拿去任何支持的中转/客户端生成，效果与走 shim 一致。
+## 第 6.5 步 · 对抗复核（结构 + AI 味黑名单双检查，必做）
 
-#### 方案一/二的公共参数
-
-- 模型自动降级链：`--model` → `IMG_MODEL` → 网关 `/v1/models` 动态发现 → 硬编码兜底；失败原因逐条写进 `manifest.json` 的 `images[].failures`。
-- 尺寸降级：`3:4` → `768x1024` → `1024x1536`；成功<3 张退出码 4，用 `--pages 2,4` 补页，`--force` 整页重生成。
-- 垫图可选：`--use-ref` 走 `/images/edits`（带风格隔离指令），默认不开。
-
-### 生图报错：脚本自己认，自己解决
-
-失败不是 HTTP 码，而是上游页面文案。脚本把每条失败归成一类，并在 stderr 直接给出动作；归类同时写进 `manifest.json` 的 `images[].kinds / actions`。
-
-| 归类 | 触发文案 | 脚本怎么做 |
-|---|---|---|
-| `blocked` | violates our Terms of Use / content policy / flagged | 本页立即放弃，不再换模型硬试；改 `visual_zh` 后 `--pages N --force` 补图 |
-| `upstream` | something went wrong / please try again / rate limit | 自动重试，不需要人管 |
-| `auth` | sign in / session expired / captcha | 运行 `banana-shim\login-arena.py` 重新登录 |
-| `conn` | 无法连接 / actively refused / 10061 | 运行 `banana-shim\start-guard.cmd` 拉起 shim |
-
-看到 `归类=blocked` 就改文案，别原句重试——同一句试 8 次只会浪费 8 次额度。
-
-## 第 6 步 · 小红书配文
-
-写 `<DIR>/work/copy.json`（title 需带 1-2 个 emoji，这是唯一硬校验；正文与 tags 的字数、条数都不设限）：
+`viral_pipeline.py copy` 落盘时已经自动跑了一遍 `structure_gate`（核对 `structure_tag` 最近 2 篇不重复 + 整篇配文黑名单与反衬式重构）。如单独复核，也可手工跑：
 
 ```powershell
-.venv\Scripts\python.exe skills/builtin/baicatcha/scripts/viral_pipeline.py copy --dir "<DIR>" --json "<DIR>/work/copy.json"
+.venv\Scripts\python.exe skills/builtin/baicatcha/scripts/structure_gate.py --dir "<DIR>" --tag <storyboard.json 里的 structure_tag> --text "<配文正文>" --opening "<配文开头段>" --pages-json "<DIR>/pages.json"
 ```
+
+规则来源与人工对抗复核（对比者/挑刺者/扫描者）见 `profiles/图文故事/anti-template.md` 第六节。
+退出码 2＝结构近期重复或命中黑名单，回 storyboard/copy 步骤换结构重写，不是换措辞；
+不加 `--allow-repeat` 这类放行参数——结构重复没有"确实要放行"的例外，字面查重才有。
 
 ## 第 7 步 · 进发布队列（draft）
+
+平台沿用第 6 步记下的（不给 `--platform` 就跟 copy 一致），默认抖音：
 
 ```powershell
 .venv\Scripts\python.exe skills/builtin/baicatcha/scripts/viral_pipeline.py enqueue --dir "<DIR>"

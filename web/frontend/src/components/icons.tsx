@@ -8,6 +8,16 @@ const svg = (size = 18, sw = 1.8) => ({
   strokeLinecap: 'round' as const, strokeLinejoin: 'round' as const,
 });
 
+export const IconAlgorithmUpdates = ({ size }: P) => <svg {...svg(size)}><path d="M4 6h10M4 12h6M4 18h10"/><circle cx="17" cy="6" r="2"/><circle cx="13" cy="12" r="2"/><circle cx="17" cy="18" r="2"/><path d="M19 12h2"/></svg>;
+export const IconCompetitorAnalysis = ({ size }: P) => <svg {...svg(size)}><circle cx="10" cy="10" r="6"/><path d="m14.5 14.5 5 5M7 11l2-2 2 2 2-3"/></svg>;
+export const IconContentGap = ({ size }: P) => <svg {...svg(size)}><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M17.5 14v7M14 17.5h7"/></svg>;
+export const IconPlatformDiff = ({ size }: P) => <svg {...svg(size)}><rect x="3" y="4" width="7" height="16" rx="2"/><rect x="14" y="4" width="7" height="16" rx="2"/><path d="M6 8h1M17 8h1M6 12h1M17 12h1M6 16h1M17 16h1"/></svg>;
+export const IconEventCalendar = ({ size }: P) => <svg {...svg(size)}><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M7 3v4M17 3v4M3 10h18m-9 3 .8 1.6 1.8.3-1.3 1.3.3 1.8-1.6-.8-1.6.8.3-1.8-1.3-1.3 1.8-.3z"/></svg>;
+export const IconNewsIntel = ({ size }: P) => <svg {...svg(size)}><path d="M4 4h16v16H4zM7 8h4v4H7zM14 8h3M14 12h3M7 16h10"/></svg>;
+export const IconRssFeed = ({ size }: P) => <svg {...svg(size)}><circle cx="5" cy="19" r="1"/><path d="M4 11a9 9 0 0 1 9 9M4 4a16 16 0 0 1 16 16"/></svg>;
+export const IconTrendingTopics = ({ size }: P) => <svg {...svg(size)}><path d="M4 17 9 12l3 3 7-7M15 8h4v4"/><path d="M4 21h16"/></svg>;
+export const IconAudienceUgc = ({ size }: P) => <svg {...svg(size)}><path d="M4 14V6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-5l-4 3v-3H6a2 2 0 0 1-2-2Z"/><circle cx="9" cy="9" r="1"/><circle cx="15" cy="9" r="1"/><path d="M9 12c1.5 1 4.5 1 6 0"/></svg>;
+
 export const IconChat = ({ size, className, strokeWidth }: P) => (
   <svg {...svg(size, strokeWidth)} className={className}>
     <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
@@ -175,6 +185,15 @@ export const IconFolder = ({ size, className, strokeWidth }: P) => (
   </svg>
 );
 
+/** 打开所在文件夹：文件夹 + 指向右上的箭头（在系统资源管理器里定位）。 */
+export const IconFolderOpen = ({ size, className, strokeWidth }: P) => (
+  <svg {...svg(size, strokeWidth)} className={className}>
+    <path d="M4 20a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2v3" />
+    <path d="M15 20h7v-7" />
+    <path d="m22 20-6.5-6.5" />
+  </svg>
+);
+
 export const IconFolderPlus = ({ size, className, strokeWidth }: P) => (
   <svg {...svg(size, strokeWidth)} className={className}>
     <path d="M4 20a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2Z" />
@@ -228,5 +247,15 @@ export const IconBookmark = ({ size, className, strokeWidth }: P) => (
 export const IconPublish = ({ size, className, strokeWidth }: P) => (
   <svg {...svg(size, strokeWidth)} className={className}>
     <path d="m3 11 18-5v12L3 14v-3z" /><path d="M11.6 16.8a3 3 0 1 1-5.8-1.6" />
+  </svg>
+);
+export const IconArena = ({ size, className, strokeWidth }: P) => (
+  <svg {...svg(size, strokeWidth)} className={className}>
+    <path d="M6 9H4.5a2.5 2.5 0 0 1 0-5H6" />
+    <path d="M18 9h1.5a2.5 2.5 0 0 0 0-5H18" />
+    <path d="M4 22h16" />
+    <path d="M10 14.66V17c0 .55-.47.98-.97 1.21C7.85 18.75 7 20.24 7 22" />
+    <path d="M14 14.66V17c0 .55.47.98.97 1.21C16.15 18.75 17 20.24 17 22" />
+    <path d="M18 2H6v7a6 6 0 0 0 12 0V2Z" />
   </svg>
 );

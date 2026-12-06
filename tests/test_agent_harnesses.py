@@ -97,6 +97,18 @@ def test_native_model_endpoint_uses_project_root_without_writing_config(sandbox,
     assert not list(web.SESSIONS_DIR.glob("harness/*"))
 
 
+def test_native_model_endpoint_supports_hermes(sandbox, monkeypatch):
+    async def models(selected, request):
+        assert selected == "hermes"
+        assert request.cwd == web.PROJECT_ROOT
+        return [{"id": "provider/model", "label": "Model", "default": True}]
+
+    monkeypatch.setattr(native_models, "available_models", models)
+    response = sandbox.post("/api/settings/harness/models/hermes")
+    assert response.status_code == 200
+    assert response.json()["models"][0]["id"] == "provider/model"
+
+
 @pytest.mark.parametrize(("error", "status"), [
     (HarnessError("secret-test-key"), 409),
     (OSError("secret-test-key"), 409),
@@ -118,6 +130,229 @@ def request_for(tmp_path, runtime, mode="normal", native_id="", model="test-mode
            "FAKE_HARNESS_AUDIT": str(tmp_path / "audit.jsonl"), "OPENAI_API_KEY": "secret-test-key"}
     return RunRequest("hello", tmp_path, env, native_id, model, "read-only", 10,
                       (sys.executable, str(FIXTURE), runtime))
+
+
+@pytest.mark.parametrize("mode,state", [("login-success", "success"), ("login-failure", "failed"),
+                                        ("login-bad-url", "failed")])
+def test_codex_login_handles_early_completion_and_redacts_failures(tmp_path, mode, state):
+    from easel.harnesses.codex_login import CodexLogin
+    async def scenario():
+        login = CodexLogin()
+        await login.start(request_for(tmp_path, "codex", mode))
+        await login.task
+        result = login.snapshot()
+        assert result["state"] == state
+        assert "authUrl" not in result and "userCode" not in result
+        assert "private-token" not in json.dumps(result) and "evil.example" not in json.dumps(result)
+        assert not login.pending
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("method", ["browser", "device"])
+def test_codex_login_pending_is_reused_and_cancelled_without_logout(tmp_path, method):
+    from easel.harnesses.codex_login import CodexLogin
+    async def scenario():
+        login = CodexLogin()
+        request = request_for(tmp_path, "codex", "login-pending")
+        result = await login.start(request, method)
+        assert result["state"] == "pending"  # Unrelated completion must not finish this attempt.
+        assert result["authUrl"].startswith("https://")
+        if method == "device":
+            assert result["userCode"] == "TEST-1234"
+        assert (await login.start(request, method))["id"] == result["id"]
+        with pytest.raises(HarnessError):
+            await login.cancel("stale-id")
+        assert login.pending
+        cancelled = await login.cancel(result["id"])
+        assert cancelled["state"] == "cancelled" and "authUrl" not in cancelled
+        assert not login.pending
+        methods = [row.get("method") for row in audit(tmp_path)]
+        assert methods.count("account/login/start") == 1
+        assert "account/login/cancel" in methods and "account/logout" not in methods
+    asyncio.run(scenario())
+
+
+def test_codex_login_timeout_and_shutdown_cleanup(tmp_path, monkeypatch):
+    from easel.harnesses import codex_login
+    monkeypatch.setattr(codex_login, "TIMEOUT_CODEX_LOGIN", 0.02)
+    async def scenario():
+        login = codex_login.CodexLogin()
+        await login.start(request_for(tmp_path, "codex", "login-pending"))
+        await login.task
+        assert login.snapshot()["state"] == "expired"
+        assert "authUrl" not in login.snapshot()
+        await login.start(request_for(tmp_path, "codex", "login-pending"))
+        await login.close()
+        assert login.snapshot()["state"] == "cancelled" and not login.pending
+    asyncio.run(scenario())
+
+
+def test_codex_login_start_failure_never_leaves_waiting_browser(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from easel.harnesses import codex_login
+    def unavailable(_):
+        raise HarnessError("sensitive native error")
+    monkeypatch.setattr(codex_login, "base_command", unavailable)
+    async def scenario():
+        login = codex_login.CodexLogin()
+        result = await asyncio.wait_for(login.start(replace(request_for(tmp_path, "codex"), command=())), 1)
+        assert result["state"] == "failed" and "sensitive" not in str(result)
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("url", ["javascript:alert(1)", "http://auth.openai.com/login",
+                                "https://auth.openai.com.evil.test/login", "https://user@chatgpt.com/login",
+                                "https://chatgpt.com:1234/login", "https://evil.test/login"])
+def test_codex_login_rejects_untrusted_redirect_urls(url):
+    from easel.harnesses.codex_login import official_login_url
+    with pytest.raises(HarnessError):
+        official_login_url(url)
+
+
+def test_codex_login_routes_preserve_settings_and_enforce_task_guard(sandbox, monkeypatch, tmp_path):
+    from easel.harnesses.codex_login import CodexLogin
+    monkeypatch.setattr(web, "_CODEX_LOGIN", CodexLogin())
+    monkeypatch.setattr(web, "_codex_diagnostic_request", lambda *args: request_for(tmp_path, "codex", "login-pending"))
+    before = (web.OUTPUTS_DIR / "_harness" / "config.json").read_bytes()
+    response = sandbox.post("/api/settings/harness/codex/login", json={"method": "browser"})
+    assert response.status_code == 200 and response.json()["state"] == "pending"
+    identifier = response.json()["id"]
+    state = sandbox.get("/api/settings/harness/codex/login")
+    assert state.headers["cache-control"] == "no-store" and state.json()["id"] == identifier
+    assert sandbox.post("/api/settings/harness/codex/probe", json={}).status_code == 409
+    assert sandbox.post("/api/settings/harness/codex/login/cancel", json={"id": identifier}).json()["state"] == "cancelled"
+    assert (web.OUTPUTS_DIR / "_harness" / "config.json").read_bytes() == before
+    monkeypatch.setattr(web, "_RUNNING_CHAT", {"busy": object()})
+    assert sandbox.post("/api/settings/harness/codex/login", json={}).status_code == 409
+    assert sandbox.post("/api/settings/harness/codex/login", json={"method": "bad"}).status_code == 400
+
+
+def test_codex_logout_calls_native_account_logout_and_preserves_easel_state(sandbox, monkeypatch, tmp_path):
+    from easel.harnesses.codex_login import CodexLogin
+    monkeypatch.setattr(web, "_CODEX_LOGIN", CodexLogin())
+    monkeypatch.setattr(web, "_codex_diagnostic_request", lambda *args: request_for(tmp_path, "codex"))
+    before = (web.OUTPUTS_DIR / "_harness" / "config.json").read_bytes()
+    response = sandbox.post("/api/settings/harness/codex/logout")
+    assert response.status_code == 200 and response.json()["state"] == "logged_out"
+    assert "account/logout" in [row.get("method") for row in audit(tmp_path)]
+    assert (web.OUTPUTS_DIR / "_harness" / "config.json").read_bytes() == before
+
+
+@pytest.mark.parametrize("mode,state", [("normal", "authenticated"), ("logged-out", "unauthenticated"),
+                                        ("external", "external"), ("quota-unavailable", "authenticated")])
+def test_codex_diagnostics_redacts_account_and_does_not_infer(tmp_path, mode, state):
+    from easel.harnesses.codex_diagnostics import account_status
+    result = asyncio.run(account_status(request_for(tmp_path, "codex", mode)))
+    assert result["state"] == state
+    assert "private" not in json.dumps(result) and "do-not-expose" not in json.dumps(result)
+    assert all(row.get("method") not in ("thread/start", "turn/start") for row in audit(tmp_path))
+    if mode == "normal":
+        assert result["windows"] == [{"window": "primary", "usedPercent": 25,
+                                      "windowDurationMins": 300, "resetsAt": 1900000000}]
+
+
+@pytest.mark.parametrize("mode,code", [("normal", None), ("auth-error", "auth"), ("error", "model")])
+def test_codex_probe_is_ephemeral_readonly_and_reports_inference_failure(tmp_path, mode, code):
+    from dataclasses import replace
+    from easel.harnesses.codex_diagnostics import probe
+    result = asyncio.run(probe(replace(request_for(tmp_path, "codex", mode), codex_effort="low")))
+    assert result["ok"] is (code is None)
+    if code:
+        assert result["error"]["code"] == code
+        assert "private-token" not in json.dumps(result) and "secret-test-key" not in json.dumps(result)
+    messages = {row.get("method"): row.get("params") for row in audit(tmp_path)}
+    assert messages["thread/start"]["ephemeral"] is True
+    assert messages["thread/start"]["sandbox"] == "read-only"
+    assert messages["turn/start"]["approvalPolicy"] == "never"
+    assert messages["turn/start"]["effort"] == "low"
+
+
+def test_codex_progress_usage_images_and_effort_are_thread_scoped(tmp_path):
+    from dataclasses import replace
+    events = []
+    request = replace(request_for(tmp_path, "codex", "progress"),
+                      codex_effort="high", images=(str(tmp_path / "image.png"),))
+    request = replace(request, env={**request.env, "FAKE_PROGRESS_COMMAND": "cat README.md # secret-test-key"})
+    async def reject(questions):
+        raise AssertionError("No approvals expected")
+    asyncio.run(CodexAdapter().run(request, lambda *event: events.append(event), reject, lambda _: None))
+    activity = "\n".join(text for kind, text in events if kind == "activity")
+    assert "cat README.md" in activity and "退出码 0" in activity and "outputs/draft.txt" in activity
+    assert "123 tokens" in activity and "9999" not in activity
+    assert "secret-test-key" not in activity
+    turn = next(row["params"] for row in audit(tmp_path) if row.get("method") == "turn/start")
+    assert turn["effort"] == "high"
+    assert turn["input"][-1] == {"type": "localImage", "path": str(tmp_path / "image.png")}
+
+
+def test_codex_catalog_exposes_actual_efforts_and_modalities(tmp_path, monkeypatch):
+    monkeypatch.setattr(native_models, "base_command", lambda _: [sys.executable, str(FIXTURE), "codex"])
+    result = asyncio.run(native_models.available_models("codex", request_for(tmp_path, "codex", "capabilities")))
+    assert result[0]["efforts"] == ["low", "high"]
+    assert result[0]["defaultEffort"] == "high"
+    assert result[0]["inputModalities"] == ["text", "image"]
+
+
+def test_codex_stderr_failure_returns_only_safe_actionable_hint(tmp_path):
+    from dataclasses import replace
+    request = request_for(tmp_path, "codex", "stderr-exit")
+    request = replace(request, env={**request.env, "EASEL_AGENT_RUNTIME": "codex"})
+    async def reject(questions):
+        raise AssertionError("No approval expected")
+    with pytest.raises(HarnessError, match="codex login") as error:
+        asyncio.run(CodexAdapter().run(request, lambda *_: None, reject, lambda _: None))
+    assert "do-not-expose" not in str(error.value)
+
+
+def test_codex_diagnostic_endpoints_do_not_save_and_validate_options(sandbox, monkeypatch):
+    from easel.harnesses import codex_diagnostics
+    async def status(request):
+        assert request.cwd == web.PROJECT_ROOT and not request.native_id
+        return {"state": "authenticated", "windows": []}
+    async def probe(request):
+        assert request.model == "preview-model" and request.codex_effort == "high"
+        assert request.sandbox == "read-only" and not request.codex_auto_approve
+        return {"ok": True}
+    monkeypatch.setattr(codex_diagnostics, "account_status", status)
+    monkeypatch.setattr(codex_diagnostics, "probe", probe)
+    before = (web.OUTPUTS_DIR / "_harness" / "config.json").read_bytes()
+    assert sandbox.get("/api/settings/harness/codex/status").json()["state"] == "authenticated"
+    assert sandbox.post("/api/settings/harness/codex/probe", json={
+        "model": "preview-model", "effort": "high"}).json()["ok"]
+    assert sandbox.post("/api/settings/harness/codex/probe", json={"effort": "invalid"}).status_code == 400
+    assert (web.OUTPUTS_DIR / "_harness" / "config.json").read_bytes() == before
+    monkeypatch.setattr(web, "_CODEX_PROBE_RUNNING", True)
+    assert sandbox.post("/api/settings/harness/codex/probe", json={}).status_code == 409
+
+
+def test_codex_effort_setting_roundtrip_and_invalid_value(sandbox):
+    result = sandbox.post("/api/settings/harness", json={"runtime": "codex", "codex_effort": "high"})
+    assert result.status_code == 200 and result.json()["codex_effort"] == "high"
+    assert sandbox.post("/api/settings/harness", json={"runtime": "api"}).json()["codex_effort"] == "high"
+    assert sandbox.post("/api/settings/harness", json={"runtime": "codex", "codex_effort": "bad"}).status_code == 400
+
+
+def test_codex_images_validate_ownership_before_returning_paths(sandbox):
+    from fastapi import HTTPException
+    response = sandbox.post("/api/upload", data={"sessionId": "picture-session"},
+                            files={"files": ("picture.png", b"fake-image", "image/png")})
+    assert response.status_code == 200
+    attachment = response.json()["files"][0]
+    request = web.ChatRequest(message="Describe", sessionId="picture-session", attachments=[attachment])
+    images = web._codex_images(request)
+    assert len(images) == 1 and Path(images[0]).is_absolute() and Path(images[0]).is_file()
+    with pytest.raises(HTTPException) as error:
+        web._codex_images(web.ChatRequest(message="Describe", sessionId="other-session", attachments=[attachment]))
+    assert error.value.status_code == 403
+    if os.name == "nt":
+        return  # Creating symlinks requires separate Windows privileges.
+    target = web.OUTPUTS_DIR / "other-image.png"
+    target.write_bytes(b"private")
+    Path(images[0]).unlink()
+    Path(images[0]).symlink_to(target)
+    with pytest.raises(HTTPException) as error:
+        web._codex_images(request)
+    assert error.value.status_code == 403
 
 
 def audit(tmp_path):
@@ -155,7 +390,9 @@ def test_web_reuses_native_process_and_resumes_after_cleanup(tmp_path, runtime, 
             assert all(message["params"]["clientInfo"]["version"] == __version__
                        for message in audit(tmp_path) if message.get("method") == "initialize")
             assert methods.count("thread/resume" if runtime == "codex" else "session/load") == 1
-            assert events == [("thinking", "思考"), ("token", "你好")] * 3
+            # acp 适配器接上会话后会额外报一条「正在等模型回话」的 activity，不参与正文断言
+            spoken = [event for event in events if event[0] != "activity"]
+            assert spoken == [("thinking", "思考"), ("token", "你好")] * 3
         finally:
             await close_sessions()
 
@@ -317,7 +554,9 @@ def test_native_events_resume_model_and_binding(tmp_path, runtime, adapter, nati
 
     asyncio.run(adapter().run(request_for(tmp_path, runtime, mode="stable-resume", native_id=native_id),
                               lambda kind, text: events.append((kind, text)), reject, identifiers.append))
-    assert events == [("thinking", "思考"), ("token", "你好")]
+    # acp 适配器接上会话后会额外报一条「正在等模型回话」的 activity，不参与正文断言
+    spoken = [event for event in events if event[0] != "activity"]
+    assert spoken == [("thinking", "思考"), ("token", "你好")]
     assert identifiers == [native_id or ("native-thread" if runtime == "codex" else "native-session")]
     messages = audit(tmp_path)
     if runtime == "codex":
@@ -405,36 +644,179 @@ def test_codex_fatal_event_does_not_wait_until_timeout(tmp_path):
             request_for(tmp_path, "codex", "fatal"), lambda *args: None, reject, lambda identifier: None), 5))
 
 
-def test_acp_cannot_silently_replace_unsupported_history(tmp_path):
+def test_acp_tries_session_load_even_if_agent_advertises_no_resume(tmp_path):
+    """自 2026-10-26 起不再拿 loadSession 声明当真：先试 session/load，失败才报错。
+
+    实测自家桥早先把 loadSession 报成 false，一判定就直接告诉用户「不支持历史续接」，
+    其实 load 本身是好的。这里固定住「永不悄悄换成 session/new」这条底线。
+    """
     async def reject(questions):
         raise AssertionError
 
-    with pytest.raises(HarnessError, match="不支持历史续接"):
-        asyncio.run(ACPAdapter().run(request_for(tmp_path, "acp", "no-resume", "existing"),
-                                    lambda *args: None, reject, lambda identifier: None))
+    identifiers = []
+    asyncio.run(ACPAdapter().run(request_for(tmp_path, "acp", "no-resume", "existing"),
+                                 lambda *args: None, reject, identifiers.append))
+    assert identifiers == ["existing"]           # 续在原会话上，没有另起一段
     assert not any(message.get("method") == "session/new" for message in audit(tmp_path))
 
 
 @pytest.mark.parametrize("runtime,adapter,cancel_method", [
     ("codex", CodexAdapter, "turn/interrupt"), ("acp", ACPAdapter, "session/cancel")])
-def test_cancel_interrupts_native_turn(tmp_path, runtime, adapter, cancel_method):
+def test_cancel_interrupts_native_turn(tmp_path, monkeypatch, runtime, adapter, cancel_method):
     async def exercise():
+        started = asyncio.Event()
+        original_call = RPC.call
+        async def call(self, method, *args, **kwargs):
+            result = await original_call(self, method, *args, **kwargs)
+            if method == "turn/start":
+                started.set()
+            return result
+        monkeypatch.setattr(RPC, "call", call)
         async def reject(questions):
             raise AssertionError
         task = asyncio.create_task(adapter().run(request_for(tmp_path, runtime, "hang"),
                                                 lambda *args: None, reject, lambda identifier: None))
-        for attempt in range(100):
+        deadline = asyncio.get_running_loop().time() + 10
+        while asyncio.get_running_loop().time() < deadline:
             await asyncio.sleep(0.02)
             path = tmp_path / "audit.jsonl"
-            if path.exists() and any(message.get("method") in ("turn/start", "session/prompt") for message in audit(tmp_path)):
+            if ((runtime == "codex" and started.is_set())
+                    or (runtime == "acp" and path.exists()
+                        and any(message.get("method") == "session/prompt" for message in audit(tmp_path)))):
                 break
-        await asyncio.sleep(0.05)
+        else:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            pytest.fail("native turn did not start before cancellation test deadline")
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
 
     asyncio.run(exercise())
     assert any(message.get("method") == cancel_method for message in audit(tmp_path))
+
+
+def test_acp_tool_activity_disarms_first_event_watchdog_without_task_leak(tmp_path):
+    from dataclasses import replace
+
+    request = request_for(tmp_path, "acp", mode="tool-first")
+    request = replace(request, env={**request.env,
+        "EASEL_ACP_FIRST_EVENT_TIMEOUT_SECONDS": "0.05",
+        "EASEL_ACP_FIRST_EVENT_ACTIVITY_SECONDS": "0.01",
+        "FAKE_HARNESS_TOOL_DELAY": "0.15"})
+
+    async def exercise():
+        events = []
+
+        async def reject(questions):
+            raise AssertionError("No permissions expected")
+
+        await ACPAdapter().run(request, lambda kind, text: events.append((kind, text)),
+                               reject, lambda identifier: None)
+        await asyncio.sleep(0)
+        assert ("token", "你好") in events
+        assert any(kind == "steps" for kind, text in events)
+        assert not [task for task in asyncio.all_tasks()
+                    if task.get_name() in ("easel-acp-prompt", "easel-acp-first-event")]
+
+    asyncio.run(exercise())
+    methods = [message.get("method") for message in audit(tmp_path)]
+    assert methods.count("session/prompt") == 1
+    assert "session/cancel" not in methods
+
+
+def test_acp_first_event_timeout_cancels_once_without_retry_or_task_leak(tmp_path):
+    from dataclasses import replace
+
+    request = request_for(tmp_path, "acp", mode="hang")
+    request = replace(request, env={**request.env,
+        "EASEL_ACP_FIRST_EVENT_TIMEOUT_SECONDS": "0.05",
+        "EASEL_ACP_FIRST_EVENT_ACTIVITY_SECONDS": "0.01"})
+
+    async def exercise():
+        events = []
+
+        async def reject(questions):
+            raise AssertionError("No permissions expected")
+
+        with pytest.raises(HarnessError, match="首个响应.*未自动重发"):
+            await ACPAdapter().run(request, lambda kind, text: events.append((kind, text)),
+                                   reject, lambda identifier: None)
+        await asyncio.sleep(0)
+        assert any(kind == "activity" and "首个响应" in text for kind, text in events)
+        assert not [task for task in asyncio.all_tasks()
+                    if task.get_name() in ("easel-acp-prompt", "easel-acp-first-event")]
+
+    asyncio.run(exercise())
+    methods = [message.get("method") for message in audit(tmp_path)]
+    assert methods.count("session/prompt") == 1
+    assert methods.count("session/cancel") == 1
+
+
+@pytest.mark.parametrize("native_id", ["", "existing"])
+def test_acp_warm_then_run_reuses_same_process_and_native_session(tmp_path, native_id):
+    from dataclasses import replace
+    from easel.harnesses.rpc import close_sessions, live_entry
+
+    async def exercise():
+        request = replace(request_for(tmp_path, "acp", native_id=native_id), session_key="warm-reuse")
+        adapter = ACPAdapter()
+        identifiers = []
+        events = []
+
+        async def reject(questions):
+            raise AssertionError("No permissions expected")
+
+        try:
+            await adapter.warm(request, identifiers.append)
+            bound_id = identifiers[-1]
+            assert bound_id == (native_id or "native-session")
+            assert not any(message.get("method") == "session/prompt" for message in audit(tmp_path))
+            warmed_pid = live_entry("warm-reuse", acp=True)["rpc"].process.pid
+            await adapter.run(replace(request, native_id=bound_id),
+                              lambda kind, text: events.append((kind, text)), reject, identifiers.append)
+            assert live_entry("warm-reuse", acp=True)["rpc"].process.pid == warmed_pid
+            assert identifiers == [bound_id, bound_id]
+            assert ("token", "你好") in events
+        finally:
+            await close_sessions()
+
+    asyncio.run(exercise())
+    methods = [message.get("method") for message in audit(tmp_path)]
+    assert methods.count("initialize") == 1
+    assert methods.count("session/new") == (0 if native_id else 1)
+    assert methods.count("session/load") == (1 if native_id else 0)
+    assert methods.count("session/prompt") == 1
+
+
+@pytest.mark.parametrize("mode", ["slow-cancel", "ignore-cancel"])
+def test_acp_cancellation_waits_for_response_but_has_a_deadline(tmp_path, mode):
+    async def exercise():
+        async def reject(questions):
+            raise AssertionError("unexpected permission request")
+        task = asyncio.create_task(ACPAdapter().run(request_for(tmp_path, "acp", mode),
+                                   lambda *args: None, reject, lambda identifier: None))
+        try:
+            deadline = asyncio.get_running_loop().time() + 10
+            while asyncio.get_running_loop().time() < deadline:
+                await asyncio.sleep(0.02)
+                path = tmp_path / "audit.jsonl"
+                if path.exists() and any(m.get("method") == "session/prompt" for m in audit(tmp_path)):
+                    break
+            else:
+                pytest.fail("ACP fixture did not start its prompt")
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 8)
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+    asyncio.run(exercise())
+    methods = [message.get("method") for message in audit(tmp_path)]
+    assert methods.count("session/prompt") == 1
+    assert methods.count("session/cancel") == 1
+    assert ("fixture/cancel-completed" in methods) == (mode == "slow-cancel")
 
 
 def test_rpc_stderr_and_invalid_json(tmp_path):
@@ -517,6 +899,8 @@ def test_binding_is_hashed_durable_and_cannot_change_owner(tmp_path):
                                        ("opencode", "opencode-ai/bin/opencode")])
 def test_windows_npm_launcher_is_shell_free(tmp_path, monkeypatch, name, script):
     launcher = tmp_path / f"{name}.cmd"
+    target = script.replace("/", "\\")
+    launcher.write_text(f'"%_prog%" "%dp0%\\node_modules\\{target}" %*\n', encoding="utf-8")
     entry = tmp_path / "node_modules" / script
     entry.parent.mkdir(parents=True)
     entry.touch()
@@ -528,6 +912,7 @@ def test_windows_npm_launcher_is_shell_free(tmp_path, monkeypatch, name, script)
 
 def test_windows_opencode_native_executable_launcher(tmp_path, monkeypatch):
     launcher = tmp_path / "opencode.cmd"
+    launcher.write_text('"%dp0%\\node_modules\\opencode-ai\\bin\\opencode.exe" %*\n', encoding="utf-8")
     native = tmp_path / "node_modules" / "opencode-ai" / "bin" / "opencode.exe"
     native.parent.mkdir(parents=True)
     native.touch()
@@ -539,6 +924,8 @@ def test_windows_opencode_native_executable_launcher(tmp_path, monkeypatch):
                                        ("opencode", "opencode-ai/bin/opencode")])
 def test_windows_npm_launcher_prefers_adjacent_node(tmp_path, monkeypatch, name, script):
     launcher = tmp_path / f"{name}.cmd"
+    target = script.replace("/", "\\")
+    launcher.write_text(f'"%_prog%" "%dp0%\\node_modules\\{target}" %*\n', encoding="utf-8")
     entry = tmp_path / "node_modules" / script
     entry.parent.mkdir(parents=True)
     entry.touch()
@@ -700,11 +1087,21 @@ def test_legacy_connection_endpoint_respects_task_lock_and_preserves_settings(sa
 
 
 @pytest.mark.parametrize("prefix", ["", "web:"])
-def test_old_openclaw_history_is_not_silently_replaced(sandbox, prefix):
+def test_old_openclaw_history_follows_explicit_model_switch(sandbox, prefix, monkeypatch):
+    """老 OpenClaw 会话遇上「用户换了别的引擎的模型」：改绑过去接着聊，旧 transcript 原样留着。"""
     web.OPENCLAW_SESSIONS_DIR.mkdir()
-    (web.OPENCLAW_SESSIONS_DIR / f"{web._openclaw_session_id(prefix + 'old')}.jsonl").write_text("{}")
-    assert sandbox.post("/api/chat", json={"sessionId": "old", "message": "hello"}).status_code == 409
-    assert not store.binding(web.SESSIONS_DIR, "old")
+    transcript = web.OPENCLAW_SESSIONS_DIR / f"{web._openclaw_session_id(prefix + 'old')}.jsonl"
+    transcript.write_text("{}")
+
+    class Fake:
+        async def run(self, request, emit, ask, bind):
+            bind("switched-native")
+            emit("token", "接着聊")
+
+    monkeypatch.setattr(web.harnesses, "adapter", lambda runtime: Fake())
+    assert sandbox.post("/api/chat", json={"sessionId": "old", "message": "hello"}).status_code == 200
+    assert store.binding(web.SESSIONS_DIR, "old")["runtime"] == "codex"
+    assert transcript.read_text() == "{}"        # 旧记录没有被改写或删除
 
 
 def test_old_gateway_settings_endpoints_do_not_run_for_native(sandbox):
@@ -757,9 +1154,149 @@ def test_web_stream_replay_resume_and_delete(sandbox, monkeypatch):
     assert last["text"] == "成功" and last["clean_end"] is True
     assert "成功" in sandbox.get("/api/chat/jobs/second/stream").text
     assert sandbox.post("/api/settings/harness", json={"runtime": "opencode"}).status_code == 200
-    assert sandbox.post("/api/chat", json={"sessionId": "same", "message": "hello"}).status_code == 409
+    # 换底座后同一段对话继续跑在新区底座上（以前这里直接 409，逼用户开新窗口）
+    assert sandbox.post("/api/chat", json={"sessionId": "same", "message": "hello"}).status_code == 200
+    assert store.binding(web.SESSIONS_DIR, "same")["runtime"] == "opencode"
     assert sandbox.delete("/api/session/same").json()["deleted"]
     assert not store.binding(web.SESSIONS_DIR, "same")
+
+
+@pytest.mark.parametrize("runtime", ["codex", "opencode", "acp"])
+@pytest.mark.parametrize("endpoint", ["/api/chat", "/api/chat/stream"])
+def test_native_stream_persists_identity_and_rejects_duplicate(sandbox, monkeypatch, runtime, endpoint):
+    from easel.run_store import RunStore
+    calls = []
+    monkeypatch.setattr(web, "_chat_backend", lambda key, handoff=None: runtime)
+
+    class Fake:
+        async def run(self, request, emit, ask, bind):
+            record = RunStore(web.SESSIONS_DIR / "runs.sqlite3").get("native-turn")
+            assert record.backend == runtime and record.state == "running"
+            assert web._session_lock("same").locked()
+            calls.append(request)
+            bind("native-session")
+            emit("token", "saved result")
+
+    monkeypatch.setattr(web.harnesses, "adapter", lambda runtime: Fake())
+    payload = {"message": "hello", "sessionId": "same", "turnId": "native-turn"}
+    response = sandbox.post(endpoint, json=payload)
+    assert response.status_code == 200
+    if endpoint == "/api/chat":
+        assert response.json()["turnId"] == "native-turn"
+    result = sandbox.get("/api/chat/jobs/native-turn").json()
+    assert (result["backend"], result["state"], result["version"]) == (runtime, "succeeded", 3)
+    assert result["session_id"] == "same" and result["finished_at"]
+    event_file = web._job_event_file("native-turn")
+    log = event_file.read_bytes() if event_file.exists() else None
+    assert sandbox.post("/api/chat/stream", json=payload).status_code == 409
+    assert sandbox.post("/api/chat", json=payload).status_code == 409
+    assert len(calls) == 1
+    assert (event_file.read_bytes() if event_file.exists() else None) == log
+
+
+@pytest.mark.parametrize("stage", ["create", "running"])
+def test_native_storage_failure_prevents_dispatch(sandbox, monkeypatch, stage):
+    from easel.run_store import RunStore
+    import sqlite3
+
+    def unavailable(*args, **kwargs):
+        raise sqlite3.OperationalError("injected write failure")
+
+    def forbidden(runtime):
+        raise AssertionError("storage failure must prevent adapter dispatch")
+
+    monkeypatch.setattr(web.harnesses, "adapter", forbidden)
+    monkeypatch.setattr(RunStore, "create" if stage == "create" else "transition", unavailable)
+    response = sandbox.post("/api/chat/stream", json={
+        "message": "hello", "sessionId": "same", "turnId": "storage-failure"})
+    assert response.status_code == (503 if stage == "create" else 200)
+    if stage == "running":
+        assert "event: error" in response.text
+        assert sandbox.get("/api/chat/jobs/storage-failure").json()["state"] == "queued"
+    assert not web._RUNNING_CHAT and not web._HARNESS_TASKS
+    assert not web._session_lock("same").locked()
+
+
+@pytest.mark.parametrize("runtime", ["codex", "opencode", "acp"])
+def test_stream_ledger_survives_native_process_restart(sandbox, monkeypatch, tmp_path, runtime):
+    from dataclasses import replace
+    from easel.harnesses.rpc import close_sessions
+    from easel.run_store import RunStore
+
+    protocol = "codex" if runtime == "codex" else "acp"
+    native = web.harnesses.ADAPTERS[runtime]
+    monkeypatch.setattr(web, "_chat_backend", lambda key, handoff=None: runtime)
+
+    class LocalProtocol:
+        async def run(self, request, *args):
+            fixture = request_for(tmp_path, protocol, mode="stable-resume")
+            await native.run(replace(request, env=fixture.env, command=fixture.command), *args)
+
+    monkeypatch.setattr(web.harnesses, "adapter", lambda runtime: LocalProtocol())
+
+    async def exercise():
+        try:
+            for turn in ("before-restart", "after-restart"):
+                response = await web.api_chat_stream(web.ChatRequest(
+                    message="hello", sessionId="durable-session", turnId=turn))
+                events = [event async for event in response.body_iterator]
+                assert any(event["event"] == "token" and "你好" in event["data"] for event in events)
+                await close_sessions("durable-session")
+                record = RunStore(web.SESSIONS_DIR / "runs.sqlite3").get(turn)
+                assert record.state == "succeeded" and record.backend == runtime
+            methods = [message.get("method") for message in audit(tmp_path)]
+            assert methods.count("initialize") == 2
+            assert methods.count("thread/start" if protocol == "codex" else "session/new") == 1
+            assert methods.count("thread/resume" if protocol == "codex" else "session/load") == 1
+            assert methods.count("turn/start" if protocol == "codex" else "session/prompt") == 2
+        finally:
+            await close_sessions()
+
+    asyncio.run(exercise())
+
+
+def test_native_interruption_is_unknown_and_snapshot_failure_releases_locks(sandbox, monkeypatch):
+    from easel.chat_runs import DirectChatRun
+    from easel.run_store import RunStore
+
+    async def exercise():
+        started = asyncio.Event()
+
+        class Fake:
+            async def run(self, request, emit, ask, bind):
+                bind("native-session")
+                started.set()
+                await asyncio.Future()
+
+        monkeypatch.setattr(web.harnesses, "adapter", lambda runtime: Fake())
+        save = web._save_turn
+
+        def fail_final(pk, state, *args):
+            if state == "done":
+                raise OSError("snapshot disk failure")
+            save(pk, state, *args)
+
+        monkeypatch.setattr(web, "_save_turn", fail_final)
+        run = DirectChatRun(web.SESSIONS_DIR / "runs.sqlite3", "codex")
+        await run.create("cancelled-native", "same")
+        task = asyncio.create_task(web._run_harness_chat(
+            web.ChatRequest(message="hello", turnId="cancelled-native"), "same", "hello",
+            "codex", web._harness_settings(), lambda *a: None, run=run))
+        await asyncio.wait_for(started.wait(), 3)
+        task.cancel()
+        with pytest.raises(OSError, match="snapshot disk failure"):
+            await task
+        record = RunStore(run.path).get("cancelled-native")
+        assert record.state == "unknown" and record.finished_at is None
+        assert not web._RUNNING_CHAT and not web._HARNESS_TASKS
+        assert not web._session_lock("same").locked()
+        xlock = web._CrossProcLock("same")
+        try:
+            assert xlock.acquire(0)
+        finally:
+            xlock.release()
+
+    asyncio.run(exercise())
 
 
 def test_native_stream_disconnect_keeps_background_turn_and_result(sandbox, monkeypatch):
@@ -904,5 +1441,204 @@ def test_web_question_answer_and_cancellation_cleanup(sandbox):
         with pytest.raises(asyncio.CancelledError):
             await task
         assert not web._HARNESS_QUESTIONS
+
+    asyncio.run(exercise())
+
+
+def _install_acp_fixture(monkeypatch, tmp_path):
+    env = {"FAKE_HARNESS_MODE": "normal", "FAKE_HARNESS_AUDIT": str(tmp_path / "audit.jsonl")}
+    store.write_json(web.OUTPUTS_DIR / "_harness" / "config.json",
+                     {"runtime": "acp", "models": {"acp": "test-model"}, "sandbox": "read-only"})
+    store.write_json(web.OUTPUTS_DIR / "_harness" / "acp.json",
+                     {"command": [sys.executable, str(FIXTURE), "acp"]})
+    monkeypatch.setattr(web, "read_settings", lambda path: dict(env))
+    monkeypatch.setattr(web, "_proxy_env", dict)
+    monkeypatch.setattr(web, "_WARMING", set())
+    monkeypatch.setattr(web, "_LIVE_TURNS", set())
+
+
+def test_concurrent_focus_warm_retries_once_and_send_reuses_native_process(sandbox, monkeypatch, tmp_path):
+    from easel.harnesses.rpc import close_sessions, live_entry
+
+    _install_acp_fixture(monkeypatch, tmp_path)
+    original_warm = ACPAdapter.warm
+    attempts = 0
+
+    async def fail_once(self, request, bind=None):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise HarnessError("temporary warm failure")
+        await original_warm(self, request, bind)
+
+    monkeypatch.setattr(ACPAdapter, "warm", fail_once)
+
+    async def exercise():
+        try:
+            failed = await web.api_chat_warm(web.WarmRequest(sessionId="focus"))
+            assert failed["warmed"] is False
+            results = await asyncio.gather(*[
+                web.api_chat_warm(web.WarmRequest(sessionId="focus")) for _ in range(6)])
+            assert any(result["warmed"] for result in results)
+            native_id = store.binding(web.SESSIONS_DIR, "focus")["native_id"]
+            assert native_id == "native-session"
+            assert not any(message.get("method") == "session/prompt" for message in audit(tmp_path))
+            warmed_pid = live_entry("focus", acp=True)["rpc"].process.pid
+            events = []
+            await web._run_harness_chat(
+                web.ChatRequest(message="hello", sessionId="focus", turnId="focus-send"),
+                "focus", "hello", "acp", web._harness_settings(),
+                lambda kind, text: events.append((kind, text)))
+            assert ("token", "你好") in events
+            assert live_entry("focus", acp=True)["rpc"].process.pid == warmed_pid
+            assert not [task for task in asyncio.all_tasks()
+                        if task.get_name() == "easel-chat-stall-watchdog"]
+        finally:
+            await close_sessions()
+
+    asyncio.run(exercise())
+    methods = [message.get("method") for message in audit(tmp_path)]
+    assert methods.count("initialize") == 1
+    assert methods.count("session/new") == 1
+    assert methods.count("session/load") == 0
+    assert methods.count("session/prompt") == 1
+
+
+def test_first_activity_precedes_warm_wait_and_timing_has_no_content(sandbox, monkeypatch, tmp_path):
+    _install_acp_fixture(monkeypatch, tmp_path)
+    probe_started = asyncio.Event()
+    release_probe = asyncio.Event()
+    private_prompt = "private prompt body must not be logged"
+    private_response = "private response body must not be logged"
+
+    class Fake:
+        async def run(self, request, emit, ask, bind):
+            bind("timing-native")
+            emit("activity", "🧠 agent 已就绪，正在等模型回话…")
+            emit("token", private_response)
+
+    async def warm_state(sk, runtime):
+        probe_started.set()
+        await release_probe.wait()
+        return False
+
+    monkeypatch.setattr(web.harnesses, "adapter", lambda runtime: Fake())
+    monkeypatch.setattr(web, "_agent_warm_state", warm_state)
+
+    async def exercise():
+        response = await web.api_chat_stream(web.ChatRequest(
+            message=private_prompt, sessionId="sensitive-session-id", turnId="timing-turn"))
+        first = await asyncio.wait_for(anext(response.body_iterator), 2)
+        assert first["event"] == "activity"
+        assert "已收到" in json.loads(first["data"])
+        assert probe_started.is_set() and not release_probe.is_set()
+        release_probe.set()
+        events = [event async for event in response.body_iterator]
+        await asyncio.sleep(0)
+        assert events[-1]["event"] == "done"
+        assert not web._BG_TASKS and not web._HARNESS_TASKS and not web._RUNNING_CHAT
+        rows = [json.loads(line) for line in web._job_timing_file("timing-turn").read_text(
+            encoding="utf-8").splitlines()]
+        assert [row["event"] for row in rows] == [
+            "request_received", "route_skill_complete", "session_lock_acquired",
+            "acp_ready", "first_body_delta", "done"]
+        assert all(set(row) <= {"event", "elapsed_ms", "session_hash", "bytes"} for row in rows)
+        assert [row["elapsed_ms"] for row in rows] == sorted(row["elapsed_ms"] for row in rows)
+        assert next(row for row in rows if row["event"] == "first_body_delta")["bytes"] == len(
+            private_response.encode("utf-8"))
+        raw = web._job_timing_file("timing-turn").read_text(encoding="utf-8")
+        assert private_prompt not in raw and private_response not in raw
+        assert "sensitive-session-id" not in raw
+
+    asyncio.run(exercise())
+
+
+def test_error_timing_terminal_path_cleans_watchdog_and_excludes_error_text(sandbox, monkeypatch, tmp_path):
+    _install_acp_fixture(monkeypatch, tmp_path)
+    private_error = "private failure body must not be logged"
+
+    class Fake:
+        async def run(self, request, emit, ask, bind):
+            raise HarnessError(private_error)
+
+    async def warm_state(sk, runtime):
+        return True
+
+    monkeypatch.setattr(web.harnesses, "adapter", lambda runtime: Fake())
+    monkeypatch.setattr(web, "_agent_warm_state", warm_state)
+
+    async def exercise():
+        response = await web.api_chat_stream(web.ChatRequest(
+            message="hello", sessionId="error-session", turnId="error-timing-turn"))
+        events = [event async for event in response.body_iterator]
+        await asyncio.sleep(0)
+        assert any(event["event"] == "error" for event in events)
+        assert events[-1]["event"] == "done"
+        assert not web._BG_TASKS and not web._HARNESS_TASKS and not web._RUNNING_CHAT
+        assert not [task for task in asyncio.all_tasks()
+                    if task.get_name() == "easel-chat-stall-watchdog"]
+        path = web._job_timing_file("error-timing-turn")
+        raw = path.read_text(encoding="utf-8")
+        assert private_error not in raw
+        names = [json.loads(line)["event"] for line in raw.splitlines()]
+        assert names[-2:] == ["error", "done"]
+
+    asyncio.run(exercise())
+
+
+def test_job_timing_path_whitelist_and_stale_cleanup(tmp_path, monkeypatch):
+    monkeypatch.setattr(web, "SESSIONS_DIR", tmp_path / "sessions")
+    event_path = web._job_event_file("../unsafe-turn")
+    timing_path = web._job_timing_file("../unsafe-turn")
+    assert timing_path.parent == tmp_path / "sessions" / "jobs"
+    web._append_job_timing(timing_path, [{
+        "event": "request_received", "elapsed_ms": 0,
+        "session_hash": "0123456789abcdef", "text": "private body"}])
+    raw = timing_path.read_text(encoding="utf-8")
+    assert "private body" not in raw
+    assert json.loads(raw) == {
+        "event": "request_received", "elapsed_ms": 0, "session_hash": "0123456789abcdef"}
+    old = 946684800
+    os.utime(timing_path, (old, old))
+    event_path.write_text("keep event log", encoding="utf-8")
+    web._sweep_job_timing_files(force=True)
+    assert not timing_path.exists()
+    assert event_path.read_text(encoding="utf-8") == "keep event log"
+
+
+def test_scheduled_job_timing_cleanup(tmp_path, monkeypatch):
+    monkeypatch.setattr(web, "SESSIONS_DIR", tmp_path / "sessions")
+    monkeypatch.setattr(web, "_JOB_TIMING_RETENTION_SECONDS", 0.01)
+    path = web._job_timing_file("scheduled")
+    web._append_job_timing(path, [{
+        "event": "done", "elapsed_ms": 1, "session_hash": "0123456789abcdef"}])
+
+    async def exercise():
+        web._schedule_job_timing_cleanup(path)
+        await asyncio.sleep(0.05)
+        assert not path.exists()
+
+    asyncio.run(exercise())
+
+
+def test_cancelled_warm_releases_session_ownership(sandbox, monkeypatch, tmp_path):
+    _install_acp_fixture(monkeypatch, tmp_path)
+    started = asyncio.Event()
+
+    class Fake:
+        async def warm(self, request, bind=None):
+            started.set()
+            await asyncio.Future()
+
+    monkeypatch.setattr(web.harnesses, "adapter", lambda runtime: Fake())
+
+    async def exercise():
+        task = asyncio.create_task(web.api_chat_warm(web.WarmRequest(sessionId="cancel-warm")))
+        await asyncio.wait_for(started.wait(), 2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not web._session_lock("cancel-warm").locked()
+        assert "cancel-warm" not in web._WARMING
 
     asyncio.run(exercise())

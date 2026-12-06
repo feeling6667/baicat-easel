@@ -47,6 +47,7 @@
   "caption": "100-300 字发布文案",
   "hashtags": ["#话题1", "#话题2"],
   "poster_style": "card-design 风格名（如 瑞士极简 / 杂志编辑 / 手账贴纸 / 奶油温柔 …见 card-design/references/styles.md）",
+  "division": { "image_role": "story | viewpoint", "copy_role": "viewpoint | story" },
 
   "card_count": 7,
   "cards": [
@@ -88,6 +89,7 @@
 
 字段使用规则：
 
+- `division`：图与文案的分工，两个值必须相反（图讲故事→文案讲观点，或反过来）。规则见 `image-copy-division.md`；缺省时 `validate_meta.py` 只提示不报错
 - `post_format` = `image` 时，`cards[]` 必填、`shots[]` 省略
 - `post_format` = `video` 时，`shots[]` 必填；`cards[]` 只需一张 `cover` 作为封面
 - `materials[]` 仅在用户提供了素材时出现；详细工作流见 `material-intake.md`
