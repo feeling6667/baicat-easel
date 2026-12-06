@@ -23,7 +23,7 @@ if [[ ! -f "$source_skill_directory/SKILL.md" ]]; then
   exit 2
 fi
 
-if find "$source_skill_directory" -type l -print -quit | grep -q .; then
+if [[ -n "$(find "$source_skill_directory" -type l -print -quit)" ]]; then
   echo "安装验证失败：源 Skill 包含软链接" >&2
   exit 2
 fi
@@ -48,7 +48,7 @@ if [[ -z "$installed_skill" ]]; then
   exit 1
 fi
 
-if ! grep -Eq "^name:[[:space:]]*['\"]?$skill_name['\"]?[[:space:]]*$" "$installed_skill"; then
+if ! grep -Eq "^name:[[:space:]]*['\"]?${skill_name}['\"]?[[:space:]]*$" "$installed_skill"; then
   echo "安装验证失败：frontmatter name 与 $skill_name 不一致" >&2
   exit 1
 fi

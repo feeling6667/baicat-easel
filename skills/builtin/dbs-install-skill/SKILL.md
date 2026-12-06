@@ -91,7 +91,7 @@ Unix-like 系统使用符号链接；Windows 的 Bash／MSYS 环境使用目录 
 用户可能提供：
 
 - Skill 名称：`dbs-diagnosis`；
-- 相对路径：`skills/dbs-diagnosis`；
+- 相对路径：`skills/builtin/dbs-diagnosis`；
 - 绝对路径：`/Users/.../dbskill/skills/dbs-diagnosis`；
 - 外部 Skill：`/Users/.../external-skills/lark-doc`；
 - Skill 集合目录：`/Users/.../dbskill/skills`；
@@ -117,7 +117,7 @@ Unix-like 系统使用符号链接；Windows 的 Bash／MSYS 环境使用目录 
 
 ## 界面元数据闸门
 
-`link` 和 `status` 执行前，脚本从源目录开始逐级向上查找 `AGENTS.md`。找到的 `AGENTS.md` 含有 `<!-- skill-interface-gate: required -->` 标记时，脚本用本 Skill 所在仓库的 `tools/check-skill-interface-metadata.py` 校验源目录：
+`link` 和 `status` 执行前，脚本从源目录开始逐级向上查找 `AGENTS.md`。找到的 `AGENTS.md` 含有 `<!-- skill-interface-gate: required -->` 标记时，脚本要求上游完整仓库的 `<dbskill>/tools/check-skill-interface-metadata.py` 校验源目录；Easel 安装包不包含此开发工具，遇到该闸门时按下一条停止：
 
 - 校验失败时，脚本停止，不建立链接，也不查看状态；
 - 校验器不存在时，脚本同样停止；
@@ -130,20 +130,20 @@ Unix-like 系统使用符号链接；Windows 的 Bash／MSYS 环境使用目录 
 
 ## 执行安装
 
-在 dbskill 仓库根目录运行：
+在 Easel 仓库根目录运行（以下路径已按 Easel 的 builtin 布局调整）：
 
 ```bash
-skills/dbs-install-skill/scripts/install-skill.sh link <skill-name-or-path>
+skills/builtin/dbs-install-skill/scripts/install-skill.sh link <skill-name-or-path>
 ```
 
 示例：
 
 ```bash
-skills/dbs-install-skill/scripts/install-skill.sh link dbs-diagnosis
-skills/dbs-install-skill/scripts/install-skill.sh link skills/my-custom-skill
-skills/dbs-install-skill/scripts/install-skill.sh link skills
-skills/dbs-install-skill/scripts/install-skill.sh link "/absolute/path/to/skill"
-skills/dbs-install-skill/scripts/install-skill.sh link "/Users/me/external-skills"
+skills/builtin/dbs-install-skill/scripts/install-skill.sh link skills/builtin/dbs-diagnosis
+skills/builtin/dbs-install-skill/scripts/install-skill.sh link <my-custom-skill-path>
+skills/builtin/dbs-install-skill/scripts/install-skill.sh link skills/builtin
+skills/builtin/dbs-install-skill/scripts/install-skill.sh link "/absolute/path/to/skill"
+skills/builtin/dbs-install-skill/scripts/install-skill.sh link "/Users/me/external-skills"
 ```
 
 执行完成后，根据脚本输出回报公共入口、专属入口、Grok 适配层和冗余清理结果。
@@ -155,7 +155,7 @@ skills/dbs-install-skill/scripts/install-skill.sh link "/Users/me/external-skill
 用户问“装好了吗”“有没有重复”“查看安装状态”时运行：
 
 ```bash
-skills/dbs-install-skill/scripts/install-skill.sh status <skill-name-or-path>
+skills/builtin/dbs-install-skill/scripts/install-skill.sh status <skill-name-or-path>
 ```
 
 状态正常时，脚本必须输出：
@@ -177,7 +177,7 @@ skills/dbs-install-skill/scripts/install-skill.sh status <skill-name-or-path>
 用户说“卸载 Skill”“取消安装”“unlink”时运行：
 
 ```bash
-skills/dbs-install-skill/scripts/install-skill.sh unlink <skill-name-or-path>
+skills/builtin/dbs-install-skill/scripts/install-skill.sh unlink <skill-name-or-path>
 ```
 
 完成后告诉用户：源 Skill 没有被删除，只移除了公共入口、专属入口和 Grok 适配层等派生产物。

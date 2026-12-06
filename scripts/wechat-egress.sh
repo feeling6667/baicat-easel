@@ -20,7 +20,7 @@ case "${1:-status}" in
     sleep 1
     nohup "$BIN" -d "$DIR" > "$LOG" 2>&1 &
     sleep 4
-    ss -tlnp 2>/dev/null | grep -q ":${PORT}" && echo "started on 127.0.0.1:${PORT}" || { echo "FAILED, log:"; tail -n 8 "$LOG"; exit 1; }
+    ss -tlnp 2>/dev/null | grep ":${PORT}" >/dev/null && echo "started on 127.0.0.1:${PORT}" || { echo "FAILED, log:"; tail -n 8 "$LOG"; exit 1; }
     ;;
   stop)
     fuser -k ${PORT}/tcp 2>/dev/null || true

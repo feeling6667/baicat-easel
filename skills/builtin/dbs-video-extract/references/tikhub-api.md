@@ -27,8 +27,8 @@
 MCP 调用顺序：
 
 1. `initialize`；
-2. 保存响应头 `Mcp-Session-Id`；
-3. 使用同一鉴权头和 Session ID 调用 `tools/list` 或 `tools/call`。
+2. 响应包含 `Mcp-Session-Id` 时保存它；
+3. 使用同一鉴权头调用 JSON-RPC 方法 tools/list 或 tools/call；服务返回 Session ID 时继续携带它，无状态服务未返回时不强求。
 
 `https://api.tikhub.dev/mcp` 和 `https://api.tikhub.io/mcp` 不提供 MCP 服务。REST API 返回的 `api_key_scopes` 中可能出现 `/mcp`，它表示权限范围，不能当成 MCP URL。
 

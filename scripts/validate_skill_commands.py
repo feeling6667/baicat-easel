@@ -63,10 +63,21 @@ def cli_schema(script: Path) -> tuple[set[str], set[str]]:
         if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
             continue
         if node.func.attr == "add_argument":
+            declared_options = []
             for arg in node.args:
                 if isinstance(arg, ast.Constant) and isinstance(arg.value, str) \
                         and arg.value.startswith("-"):
                     options.add(arg.value)
+                    declared_options.append(arg.value)
+            # argparse synthesizes --no-<option> for BooleanOptionalAction.
+            # It is a real supported option even without its own AST literal.
+            if any(keyword.arg == "action" and isinstance(keyword.value, ast.Attribute)
+                   and isinstance(keyword.value.value, ast.Name)
+                   and keyword.value.value.id == "argparse"
+                   and keyword.value.attr == "BooleanOptionalAction"
+                   for keyword in node.keywords):
+                options.update("--no-" + option[2:] for option in declared_options
+                               if option.startswith("--"))
         elif node.func.attr == "add_parser" and node.args:
             arg = node.args[0]
             if isinstance(arg, ast.Constant) and isinstance(arg.value, str):

@@ -183,7 +183,7 @@ oc_supports() {   # $1 子命令（如 "config" / "config set"）  $2 要找的�
     eval "rc=\${$cache_var:-}"
     if [ -z "$rc" ]; then
         # shellcheck disable=SC2086  # $1 可能是 "config set" 两个词，需要分词
-        if oc $1 --help 2>&1 | grep -q -- "$2"; then rc=yes; else rc=no; fi
+        if oc $1 --help 2>&1 | grep -- "$2" >/dev/null; then rc=yes; else rc=no; fi
         eval "$cache_var=\$rc"
     fi
     [ "$rc" = yes ]
@@ -643,13 +643,13 @@ else
         ONBOARD_ARGS=(onboard --non-interactive --mode local --accept-risk)
         for optional_arg in --skip-health --skip-channels --skip-skills \
             --skip-ui --skip-hooks --skip-search; do
-            if printf '%s\n' "$ONBOARD_HELP" | grep -q -- "$optional_arg"; then
+            if printf '%s\n' "$ONBOARD_HELP" | grep -- "$optional_arg" >/dev/null; then
                 ONBOARD_ARGS+=("$optional_arg")
             fi
         done
-        if printf '%s\n' "$ONBOARD_HELP" | grep -q -- '--skip-daemon'; then
+        if printf '%s\n' "$ONBOARD_HELP" | grep -- '--skip-daemon' >/dev/null; then
             ONBOARD_ARGS+=(--skip-daemon)
-        elif printf '%s\n' "$ONBOARD_HELP" | grep -q -- '--no-install-daemon'; then
+        elif printf '%s\n' "$ONBOARD_HELP" | grep -- '--no-install-daemon' >/dev/null; then
             ONBOARD_ARGS+=(--no-install-daemon)
         fi
         run_step 'openclaw onboard' \
@@ -1184,7 +1184,7 @@ oc_try gateway.http.endpoints.chatCompletions.enabled true --json || true
 # `config validate` 直到 2026.3 才有；2026.2.x 只有 get/set/unset，直接调会报
 # "too many arguments for 'config'" 并让安装在最后一步前功尽弃。老版本上跳过即可 ——
 # 上面每个 config set 都会各自校验，schema 问题照样会当场暴露。
-if oc config --help 2>&1 | grep -qE '^\s+validate\b'; then
+if oc config --help 2>&1 | grep -E '^\s+validate\b' >/dev/null; then
     # 降级而非中断：上面每个 config set 都已各自校验过，整体 validate 失败通常是更早
     # 版本留下的陈旧键，属于可修而非致命 —— 让 doctor 去指引，别把安装卡死在这。
     if oc config validate; then

@@ -16,6 +16,23 @@ INTENTIONAL_NAME_MISMATCHES = {"skill-xhs-analyzer": "redbook"}
 # 第三方原样引入的技能：保持与上游逐字一致，重新同步时才是一份干净的 diff，
 # 因此不套用 Easel 自己的 description / metadata 写作规范。
 VENDORED_SKILLS = {"agent-reach"}
+# dbskill v3.2.3 imports retain upstream descriptions, dbs-handoff metadata and
+# full guides. Easel already loads these unlayered skills. Enumerate the
+# imports so a new native skill cannot opt out merely by choosing a dbs- name.
+# Source: https://github.com/dontbesilent2025/dbskill
+DBSKILL_IMPORTS = {
+    "dbs", "dbs-action", "dbs-ai-check", "dbs-benchmark", "dbs-chatroom",
+    "dbs-chatroom-austrian", "dbs-content", "dbs-content-risk-check",
+    "dbs-content-system", "dbs-content-value", "dbs-decision", "dbs-deconstruct",
+    "dbs-diagnosis", "dbs-goal", "dbs-good-question", "dbs-human-dispatch",
+    "dbs-install-skill", "dbs-jtbd", "dbs-knowledge", "dbs-learning",
+    "dbs-plain-writing", "dbs-report", "dbs-resonate", "dbs-restore", "dbs-save",
+    "dbs-script-flow", "dbs-skill-maker", "dbs-spread", "dbs-standard-answer",
+    "dbs-theory-grounding", "dbs-title-cover-intro", "dbs-update",
+    "dbs-video-extract", "dbs-video-navigation", "dbs-wechat-html",
+}
+# Explicitly optional in dbs: read a user's local extension only if it exists.
+OPTIONAL_INLINE_RESOURCES = {("dbs", "references/local.md")}
 # 长文写作/生产指南：篇幅本身就是内容，200 行的预算不适用于它们。
 # 逐个点名而不是放宽阈值，避免以后新技能悄悄长出几百行。
 LONG_FORM_SKILLS = {
@@ -120,18 +137,23 @@ def read_description(path: Path) -> str:
 def validate(path: Path) -> list[str]:
     fields, errors = parse_frontmatter(path)
     folder = path.parent.name
+    dbskill = folder in DBSKILL_IMPORTS
     vendored = folder in VENDORED_SKILLS
-    missing = {"name", "description", "layer"} - fields.keys()
+    required = {"name", "description"} if dbskill else {"name", "description", "layer"}
+    missing = required - fields.keys()
     if missing:
         errors.append(f"missing required keys: {', '.join(sorted(missing))}")
     extras = fields.keys() - ALLOWED_KEYS
     if extras:
         errors.append(f"unsupported keys: {', '.join(sorted(extras))}")
-    if fields.get("layer") not in LAYERS:
+    if ("layer" in fields or not dbskill) and fields.get("layer") not in LAYERS:
         errors.append(f"invalid layer: {fields.get('layer')!r}")
 
     description = read_description(path)
-    if not vendored:
+    if dbskill:
+        if not 1 <= len(description) <= 1024:
+            errors.append("imported skill description must contain 1..1024 characters")
+    elif not vendored:
         if not 80 <= len(description) <= 300:
             errors.append(f"description length must be 80..300 characters, got {len(description)}")
         if not TRIGGER_RE.search(description):
@@ -142,12 +164,16 @@ def validate(path: Path) -> list[str]:
         errors.append(f"name {fields.get('name')!r} does not match expected {expected_name!r}")
 
     text = path.read_text(encoding="utf-8")
-    if not vendored and "metadata" in fields and not re.search(
-        r"(?m)^metadata:\s*$\n(?:[ \t]+.*\n)*?[ \t]+openclaw:\s*$", text
-    ):
-        errors.append("metadata is allowed only as a metadata.openclaw runtime manifest")
+    if not vendored and "metadata" in fields:
+        metadata = re.search(r"(?m)^metadata:\s*\n((?:[ \t]+.*\n|\n)*)", text)
+        metadata_keys = set(re.findall(r"^  ([\w-]+):", metadata[1], re.M)) if metadata else set()
+        allowed_metadata = {"openclaw", "dbs-handoff"} if dbskill else {"openclaw"}
+        if fields["metadata"] or not metadata_keys or metadata_keys - allowed_metadata:
+            errors.append(
+                "unsupported skill metadata (expected openclaw runtime manifest or imported dbs-handoff)"
+                if dbskill else "metadata is allowed only as a metadata.openclaw runtime manifest")
     line_count = len(text.splitlines())
-    if line_count > 200 and folder not in LONG_FORM_SKILLS and not vendored:
+    if line_count > 200 and folder not in LONG_FORM_SKILLS and not vendored and not dbskill:
         errors.append(f"SKILL.md must stay within 200 lines, got {line_count}")
     for target in re.findall(r"\[[^]]+\]\(([^)]+)\)", text):
         clean = target.split("#", 1)[0].strip()
@@ -161,6 +187,8 @@ def validate(path: Path) -> list[str]:
     ))
     for target in sorted(inline_resources):
         clean = target.rstrip(".,;:，。；：、）)").split("#", 1)[0]
+        if (folder, clean) in OPTIONAL_INLINE_RESOURCES:
+            continue
         if not any(char in clean for char in "*{}<>") and not (path.parent / clean).exists():
             errors.append(f"missing inline resource: {target}")
     legacy_outputs = {

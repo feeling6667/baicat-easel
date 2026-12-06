@@ -46,6 +46,11 @@ def client(tmp_path, monkeypatch):
     (outs / "_login").mkdir()
     (outs / "_login" / "xhs.json").write_text("{}", encoding="utf-8")
     monkeypatch.setattr(web, "OUTPUTS_DIR", outs)
+    # The process launcher is mocked below; model a graphical Linux session too.
+    monkeypatch.setenv("DISPLAY", ":test")
+    original_which = web.shutil.which
+    monkeypatch.setattr(web.shutil, "which", lambda name: (
+        "xdg-open" if name == "xdg-open" else original_which(name)))
     with TestClient(web.app, base_url="http://127.0.0.1:7860",
                     client=("127.0.0.1", 51234)) as c:
         yield c, outs
@@ -75,6 +80,8 @@ def test_reveal_file_selects_it(client, monkeypatch):
         assert not argv[0].startswith('explorer "/select'), "开关不能落在引号内"
     elif sys.platform == "darwin":
         assert argv[:2] == ["open", "-R"]
+    else:
+        assert argv == ["xdg-open", str(expected.parent)]
 
 
 def test_reveal_folder_opens_folder_itself(client, monkeypatch):
@@ -97,6 +104,8 @@ def test_reveal_folder_opens_folder_itself(client, monkeypatch):
         assert argv[0] == f'explorer "{target}"'      # 文件夹不带 /select
     elif sys.platform == "darwin":
         assert argv == ["open", str(target)]
+    else:
+        assert argv == ["xdg-open", str(target)]
 
 
 def test_reveal_rejects_traversal_and_root(client, monkeypatch):
@@ -125,3 +134,18 @@ def test_reveal_reports_reason_when_launch_fails(client, monkeypatch):
     # 打不开也要把位置告诉用户，否则点了像没反应
     assert body["path"].endswith("note.md")
     assert body["dir"] == str((outs / "proj-a").resolve())
+
+
+@pytest.mark.skipif(os.name == "nt" or sys.platform == "darwin", reason="Linux desktop environment")
+def test_reveal_headless_machine_explains_why_without_starting_process(client, monkeypatch):
+    c, _ = client
+    monkeypatch.delenv("DISPLAY", raising=False)
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    recorder = _PopenRecorder()
+    monkeypatch.setattr(web.subprocess, "Popen", recorder)
+
+    body = c.post("/api/output/reveal", json={"path": "proj-a/note.md"}).json()
+
+    assert body["ok"] is True and body["opened"] is False
+    assert "没有图形界面" in body["reason"]
+    assert recorder.calls == []

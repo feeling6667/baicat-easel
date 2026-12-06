@@ -24,6 +24,8 @@ OPTIONAL_PATHS = {
     "skills/shared/scripts/models",
     "skills/shared/scripts/models/sh.rnnn",
     "skills/builtin/skill-wechat-publisher/wechat-publisher.yaml",
+    # dbs explicitly reads this user extension only when it is present.
+    "skills/builtin/dbs/references/local.md",
 }
 
 
@@ -75,14 +77,18 @@ def resolve_reference(document: Path, root: Path, value: str, *, link: bool) -> 
     if reference in OPTIONAL_PATHS:
         return None
     if link or reference.startswith(("../", "./")):
-        return document.parent / reference
-    if reference.startswith(("skills/", "agents/")):
-        return root / reference
-    if reference.startswith(RESOURCE_PREFIXES):
+        candidate = document.parent / reference
+    elif reference.startswith(("skills/", "agents/")):
+        candidate = root / reference
+    elif reference.startswith(RESOURCE_PREFIXES):
         if reference in RESOURCE_PREFIXES:
             return None
-        return resource_root(document, root) / reference
-    return None
+        candidate = resource_root(document, root) / reference
+    else:
+        return None
+    if candidate.resolve() in {(root / path).resolve() for path in OPTIONAL_PATHS}:
+        return None
+    return candidate
 
 
 def without_fences(text: str) -> str:

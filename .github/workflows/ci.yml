@@ -4,10 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
-  schedule:
-    # 每天 03:17 UTC 跑一次真实安装。错开整点：整点是 GitHub Actions 的高峰，
-    # 排队时间明显更长。
-    - cron: '17 3 * * *'
+  # Personal workbench: check changes and manual requests, without daily runs.
   workflow_dispatch:
 
 permissions:
@@ -198,7 +195,7 @@ jobs:
   install-real:
     name: Real install (${{ matrix.os }})
     if: >-
-      github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+      github.event_name == 'workflow_dispatch'
       || contains(github.event.pull_request.labels.*.name, 'ci:full-install')
     strategy:
       fail-fast: false

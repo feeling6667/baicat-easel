@@ -129,3 +129,24 @@ def test_windows_repository_paths_are_checked_on_any_host(tmp_path):
     issues, checked = validate_document(document, tmp_path)
     assert checked == 2
     assert len([issue for issue in issues if issue.reason == "obsolete repository path"]) == 1
+
+
+def test_dbs_optional_local_extension_is_not_a_required_file(tmp_path):
+    document = write_file(tmp_path, "skills/builtin/dbs/SKILL.md",
+                          "`references/local.md` is read only if present.\n`references/required.md`")
+    issues, checked = validate_document(document, tmp_path)
+    assert checked == 1
+    assert [issue.reference for issue in issues] == ["references/required.md"]
+
+
+def test_boolean_optional_action_generated_flag_matches_real_parser(tmp_path):
+    import runpy
+    from scripts.validate_skill_commands import cli_schema
+
+    script = write_file(tmp_path, "parser.py", "import argparse\n"
+                        "parser = argparse.ArgumentParser()\n"
+                        "parser.add_argument('--push', action=argparse.BooleanOptionalAction, default=True)\n")
+    options, _ = cli_schema(script)
+    parser = runpy.run_path(str(script))["parser"]
+    assert parser.parse_args(["--no-push"]).push is False
+    assert {"--push", "--no-push"} <= options

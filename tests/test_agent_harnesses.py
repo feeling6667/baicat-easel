@@ -1446,7 +1446,10 @@ def test_web_question_answer_and_cancellation_cleanup(sandbox):
 
 
 def _install_acp_fixture(monkeypatch, tmp_path):
-    env = {"FAKE_HARNESS_MODE": "normal", "FAKE_HARNESS_AUDIT": str(tmp_path / "audit.jsonl")}
+    # Real read_settings includes the process environment. In particular Python
+    # 3.10 on Windows needs SystemRoot for child-process DLL loading.
+    env = {**os.environ, "FAKE_HARNESS_MODE": "normal",
+           "FAKE_HARNESS_AUDIT": str(tmp_path / "audit.jsonl")}
     store.write_json(web.OUTPUTS_DIR / "_harness" / "config.json",
                      {"runtime": "acp", "models": {"acp": "test-model"}, "sandbox": "read-only"})
     store.write_json(web.OUTPUTS_DIR / "_harness" / "acp.json",
@@ -1479,7 +1482,7 @@ def test_concurrent_focus_warm_retries_once_and_send_reuses_native_process(sandb
             assert failed["warmed"] is False
             results = await asyncio.gather(*[
                 web.api_chat_warm(web.WarmRequest(sessionId="focus")) for _ in range(6)])
-            assert any(result["warmed"] for result in results)
+            assert any(result["warmed"] for result in results), results
             native_id = store.binding(web.SESSIONS_DIR, "focus")["native_id"]
             assert native_id == "native-session"
             assert not any(message.get("method") == "session/prompt" for message in audit(tmp_path))

@@ -25,7 +25,8 @@ import app  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
-def openclaw_engine(monkeypatch):
+def openclaw_engine(monkeypatch, oc_cfg):
+    # Model-channel tests must not load providers from the developer's gateway.
     monkeypatch.setenv("EASEL_AGENT_RUNTIME", "openclaw")
 
 

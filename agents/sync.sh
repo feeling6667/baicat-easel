@@ -85,7 +85,7 @@ for skill_dir in "$OPENCLAW_SKILL_SRC"/*/; do
     fi
     # ${VAR:?} 兜底：DST 若意外为空，裸写法会展开成 `rm -rf /<技能名>`。
     rm -rf "${OPENCLAW_SKILL_DST:?}/$name"
-    cp -r "$skill_dir" "$OPENCLAW_SKILL_DST/$name"
+    cp -R "$skill_dir" "$OPENCLAW_SKILL_DST/$name"
     echo "  ✓ $name"
     synced=$((synced + 1))
 done
@@ -107,7 +107,7 @@ if [ -d "$SHARED_SRC" ]; then
         done < <(find "$SHARED_SRC" -type f -name '*.md' -print0)
     else
         rm -rf "$SHARED_DST"
-        cp -r "$SHARED_SRC" "$SHARED_DST"
+        cp -R "$SHARED_SRC" "$SHARED_DST"
     fi
     echo "Shared: ✓ synced → workspace/shared/ ($(find "$SHARED_DST" -type f | wc -l) files)"
     echo ""
@@ -186,7 +186,7 @@ OUTPUTS_LINK="$OPENCLAW_WORKSPACE_DST/outputs"
 if ! "$DOCS_ONLY"; then
     if [ -d "$OUTPUTS_LINK" ] && [ ! -L "$OUTPUTS_LINK" ]; then
     # 真目录残留，搬走内容后删除
-        cp -rn "$OUTPUTS_LINK"/* "$PROJECT_ROOT/outputs/" 2>/dev/null || true
+        cp -Rn "$OUTPUTS_LINK"/* "$PROJECT_ROOT/outputs/" 2>/dev/null || true
         rm -rf "$OUTPUTS_LINK"
     fi
     rm -f "$OUTPUTS_LINK" 2>/dev/null

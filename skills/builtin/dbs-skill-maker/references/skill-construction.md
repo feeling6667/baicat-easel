@@ -6,7 +6,7 @@
 
 每个 Skill 必须有 `SKILL.md`。其他目录按实际用途添加：
 
-- `agents/openai.yaml`：Codex UI 元数据或调用策略；
+- `<skill>/agents/openai.yaml`：目标 Skill 的 Codex UI 元数据或调用策略；
 - `references/`：只在特定条件下读取的规则、标准、模式和案例；
 - `scripts/`：重复、确定且需要可靠执行的操作；
 - `assets/`：会复制或进入最终交付的模板、图片、字体和项目骨架。
@@ -62,7 +62,7 @@
 
 ## UI 元数据
 
-`agents/openai.yaml` 中：
+目标 Skill 的 `<skill>/agents/openai.yaml` 中：
 
 - 字符串全部加引号；
 - `display_name` 使用稳定名称；

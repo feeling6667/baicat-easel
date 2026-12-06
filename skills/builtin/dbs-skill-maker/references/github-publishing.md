@@ -47,7 +47,7 @@ repository/
 python3 scripts/prepare_github_repo.py <skill-directory> <staging-directory> --owner <owner> --repo <repo>
 ```
 
-脚本校验 owner 和 repo 格式，逐项比较打包前后文件，并从 `description`、`agents/openai.yaml` 和实际脚本生成 README 的用途、使用示例与依赖。它只准备本地 staging 目录，不创建远端仓库，也不 push。
+脚本校验 owner 和 repo 格式，逐项比较打包前后文件，并从目标 Skill 的 `description`、`<skill>/agents/openai.yaml` 和实际脚本生成 README 的用途、使用示例与依赖。它只准备本地 staging 目录，不创建远端仓库，也不 push。
 
 ## README 最小内容
 
