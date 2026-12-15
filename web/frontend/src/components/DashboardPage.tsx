@@ -207,7 +207,7 @@ export default function DashboardPage({ persona, gatewayStatus, apiDirect, agent
               <div className="dash-empty">还没攒选题。去热点雷达看看，遇到顺眼的点一下就收进来了。</div>
             )}
             {pendingIdeas.slice(0, 5).map((it) => (
-              <div key={it.id} className="dash-idea" onClick={() => onUseTopic(it.title)} title="点击做成内容">
+              <div key={it.id} className="dash-idea" onClick={() => onUseTopic({ title: it.title, note: it.note, source: it.source, url: it.source_url || it.url })} title="点击做成内容">
                 <span className="dash-idea-title">{it.title}</span>
                 {it.source && <span className="badge">{it.source}</span>}
                 <span className="dash-idea-go">做内容 →</span>

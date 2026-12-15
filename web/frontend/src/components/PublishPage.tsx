@@ -2,6 +2,7 @@ import { useState, useRef, useEffect, useCallback } from 'react';
 import {
   createSchedule, executeSkill, runAgent, streamChat,
   fetchAccounts, publishNow, publishStatus, submitPublishSms, fetchOutputs, mediaUrl,
+  pushPhoneDouyinDraft, fetchPhoneDouyinProgress,
 } from '../lib/api';
 import type { AccountItem, OutputFile } from '../lib/api';
 import { loadPublishDraft, savePublishDraft } from '../lib/store';
@@ -72,6 +73,7 @@ export default function PublishPage({ persona }: PublishPageProps) {
   const [showPicker, setShowPicker] = useState(false);
   const [pub, setPub] = useState<Record<string, PubState>>({});
   const [publishing, setPublishing] = useState(false);
+  const [phoneDrafting, setPhoneDrafting] = useState(false);
   // 发布时的短信验证窗口（抖音风控条件触发；没触发就不弹）
   const [pubSms, setPubSms] = useState<{ platform: string; name: string; state: string; message: string } | null>(null);
   const [pubSmsCode, setPubSmsCode] = useState('');
@@ -191,6 +193,49 @@ export default function PublishPage({ persona }: PublishPageProps) {
     } catch (e) {
       setCheckResult(e instanceof Error ? e.message : '预检失败');
     } finally { setChecking(false); }
+  };
+
+  const sendDouyinPhoneDraft = async () => {
+    if (phoneDrafting || publishing || checking) return;
+    if (selectedMedia.length === 0) {
+      showToast('请先点「选择媒体」选好图片或视频');
+      return;
+    }
+    setPhoneDrafting(true);
+    setPub((r) => ({ ...r, douyin: { status: 'publishing', msg: '📱 正在向手机抖音草稿箱推送…' } }));
+    try {
+      await pushPhoneDouyinDraft({
+        media: selectedMedia,
+        title,
+        body: effective('douyin'),
+        tags,
+      });
+      await new Promise<void>((resolve) => {
+        const iv = setInterval(() => {
+          if (!aliveRef.current) { clearInterval(iv); pollTimers.current.delete(iv); resolve(); return; }
+          fetchPhoneDouyinProgress().then((p) => {
+            if (!aliveRef.current) { clearInterval(iv); pollTimers.current.delete(iv); resolve(); return; }
+            if (p.state === 'running') {
+              setPub((r) => ({ ...r, douyin: { status: 'publishing', msg: `📱 ${p.detail || '推送中…'}` } }));
+            } else if (p.state === 'success') {
+              clearInterval(iv); pollTimers.current.delete(iv);
+              setPub((r) => ({ ...r, douyin: { status: 'ok', msg: '已存手机草稿箱 ✅' } }));
+              showToast(p.detail || '已存入手机抖音草稿箱');
+              resolve();
+            } else {
+              clearInterval(iv); pollTimers.current.delete(iv);
+              setPub((r) => ({ ...r, douyin: { status: 'fail', msg: p.detail || '推送失败' } }));
+              resolve();
+            }
+          }).catch(() => { /* retry next tick */ });
+        }, 1200);
+        pollTimers.current.add(iv);
+      });
+    } catch (e) {
+      setPub((r) => ({ ...r, douyin: { status: 'fail', msg: e instanceof Error ? e.message : '推送失败' } }));
+    } finally {
+      if (aliveRef.current) setPhoneDrafting(false);
+    }
   };
 
   // D. 一键发布（真发布，二次确认）
@@ -406,6 +451,16 @@ export default function PublishPage({ persona }: PublishPageProps) {
           <button className="btn btn-sm" disabled={empty} onClick={() => addToCalendar(platforms[0] || 'xiaohongshu')}>
             <IconCalendar size={14} /> 存草稿并排期
           </button>
+          {platforms.includes('douyin') && (
+            <button
+              className="btn btn-sm"
+              disabled={phoneDrafting || publishing || checking || selectedMedia.length === 0}
+              title="通过 USB / 安卓投屏将选中的图文或视频 + 文案直接存入手机抖音草稿箱（绝不公开发布）"
+              onClick={() => void sendDouyinPhoneDraft()}
+            >
+              {phoneDrafting ? '📱 推送草稿中…' : '📱 存手机抖音草稿箱'}
+            </button>
+          )}
           <button className="btn btn-sm btn-primary" disabled={empty || publishing || checking || !canPublish}
             title={canPublish ? '真实发布到已登录平台' : '所选平台无一键发布（B站走终端 biliup）'}
             onClick={publishAll}>

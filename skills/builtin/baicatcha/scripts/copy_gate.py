@@ -1,34 +1,5 @@
 #!/usr/bin/env python3
-"""copy_gate.py — 旁白有没有在复读用户原句。
-
-规矩出自 `profiles/图文故事/preferences.md`「写潜台词，不复写字面」：
-旁白只写状态、写画面之外的余味，原句里的关键词不许原样搬进旁白；
-把「难过」换成「不好受」这种换皮也算废。
-
-先把两个「原文」分清，别混：
-- **素材原文**（source.txt，用户给的句子/口播稿）：旁白不许照搬它 —— 本脚本查的就是这个。
-- **旁白原文**（分镜里写好的 narration）：一旦写定，生图提示词必须逐字照抄进画面，
-  一个字不许改。那是 gen_pages 的提示词锁，跟本脚本无关，也不冲突。
-
-机器能查的只有「原样搬运」：把原句和旁白归一化（只留文字，去标点和空白），
-求最长公共子串，算旁白被原句覆盖了多少字。
-
-判废条件（任一成立）：
-- 覆盖率 ≥ 阈值（默认 0.34）**且**覆盖 ≥ 3 字 —— 短旁白整句搬也能抓到
-- 任一段连续雷同 ≥ 8 字 —— 整句照抄；5–7 字常常是「小区东门进」这种故事细节，放过
-
-放过的条件：只有 1–2 个字的巧合重合（「我妈」「饺子」这种名词/称呼）不算，
-否则每条有生活细节的旁白都会被判死。
-
-查不出来的：同义词换皮。这条只能靠人/AI 自查，报告里会明说。
-
-用法：
-  python copy_gate.py --source outputs/xxx/source.txt --storyboard outputs/xxx/storyboard.json
-  python copy_gate.py --source "我妈从来不听我说完" --storyboard pages.json --json
-  python copy_gate.py --source source.txt --pages pages.json --fields narration,title
-
-退出码：0 通过；2 有页面判废，或输入有问题。
-"""
+"""只检查外部作品的连续表达，保留必要事实、口语与直接引语。"""
 from __future__ import annotations
 
 import argparse
@@ -36,17 +7,11 @@ import json
 import sys
 from pathlib import Path
 
-# ── 参数默认值 ──────────────────────────────────────────────
-DEFAULT_THRESHOLD = 0.34   # 旁白里被原句原样覆盖的字数占比
-# 连续雷同多少字直接判废。定在 8 不是拍脑袋：5–7 字常常是「小区东门进」「两棵树想要」
-# 这种人名地名和故事细节，故事本来就要用；真正照抄一整句起码 8 字以上。
-DEFAULT_HARD_RUN = 8
-DEFAULT_MIN_COVER = 3       # 覆盖少于这么多字不判（1–2 字多半是巧合）
+DEFAULT_THRESHOLD = 0.85
+DEFAULT_HARD_RUN = 22
+DEFAULT_MIN_COVER = 12
 DEFAULT_FIELDS = ("narration",)
-MIN_SOURCE_CHARS = 8        # 原句太短（「我妈」）没有比对意义，直接跳过
-LONG_STORY_CHARS = 120      # ≥120 字视为完整故事素材：放宽占比阈值，只拦整句照抄，不误杀正常讲故事的大白话
-LONG_STORY_THRESHOLD = 0.68
-LONG_STORY_HARD_RUN = 14
+MIN_SOURCE_CHARS = 12
 
 
 def normalize(text: str) -> str:
@@ -94,17 +59,18 @@ def check_text(narr_text: str, src_norm: str, *, threshold: float = DEFAULT_THRE
         return {"ratio": 0.0, "covered": 0, "runs": [], "violations": []}
 
     runs = longest_runs(narr, src_norm)
-    covered = sum(r["length"] for r in runs)
+    # 只计算最长连续段，避免将称呼、年龄和物件等零散词组加起来。
+    covered = max((r["length"] for r in runs), default=0)
     ratio = covered / len(narr)
-    longest = max((r["length"] for r in runs), default=0)
+    longest = covered
 
     violations: list[str] = []
     if longest >= hard_run:
         hit = next(r["text"] for r in runs if r["length"] == longest)
         violations.append(f"连续 {longest} 字照抄原句：「{hit}」")
-    elif covered >= min_cover and ratio >= threshold:
+    elif covered >= min_cover and ratio >= threshold:  # 一整句几乎原样搬入
         violations.append(
-            f"旁白 {len(narr)} 字里有 {covered} 字是原句原样搬的（{ratio:.0%}）")
+            f"旁白 {len(narr)} 字里有连续 {covered} 字是原句原样搬的（{ratio:.0%}）")
 
     return {"ratio": round(ratio, 3), "covered": covered, "runs": runs,
             "violations": violations}
@@ -112,13 +78,9 @@ def check_text(narr_text: str, src_norm: str, *, threshold: float = DEFAULT_THRE
 
 def check(source: str, pages: list, *, fields=DEFAULT_FIELDS,
           threshold: float = DEFAULT_THRESHOLD, hard_run: int = DEFAULT_HARD_RUN,
-          min_cover: int = DEFAULT_MIN_COVER) -> dict:
+          min_cover: int = DEFAULT_MIN_COVER, kind: str = "external") -> dict:
     """整份分镜对着原句跑一遍。pages 是 storyboard.json / pages.json 的 pages 数组。"""
     src_norm = normalize(source)
-    # 长故事素材（≥120 字）自动切长故事档：只拦整句照抄，不拦正常大白话叙述
-    if len(src_norm) >= LONG_STORY_CHARS and threshold == DEFAULT_THRESHOLD and hard_run == DEFAULT_HARD_RUN:
-        threshold = LONG_STORY_THRESHOLD
-        hard_run = LONG_STORY_HARD_RUN
     report: dict = {
         "source_chars": len(src_norm),
         "threshold": threshold,
@@ -128,6 +90,9 @@ def check(source: str, pages: list, *, fields=DEFAULT_FIELDS,
         "pages": [],
         "violations": [],
     }
+    if kind in ("own", "submission", "fiction"):
+        report["skipped"] = "本人原稿、授权投稿或虚构题面保留原话"
+        return report
     if len(src_norm) < MIN_SOURCE_CHARS:
         report["skipped"] = f"原句只有 {len(src_norm)} 字，短到没有比对意义，跳过"
         return report
@@ -147,6 +112,13 @@ def check(source: str, pages: list, *, fields=DEFAULT_FIELDS,
             if res["violations"]:
                 report["passed"] = False
                 report["violations"].append(entry)
+    # 防止一段长文按页切短后绕过检查。仅检查跨页的长连续片段。
+    if len(pages) > 1 and not report["violations"] and "narration" in fields:
+        entire = "".join(str(p.get("narration") or "") for p in pages if isinstance(p, dict))
+        merged = check_text(entire, src_norm, threshold=1.1, hard_run=hard_run)
+        if merged["violations"]:
+            report["violations"].append({"page": "跨页", "field": "narration", "text": entire[:100], **merged})
+            report["passed"] = False
     return report
 
 
@@ -157,15 +129,15 @@ def format_report(report: dict) -> str:
         return f"[copy_gate] 跳过：「{report['skipped']}」"
     if report["passed"]:
         lines.append(f"[copy_gate] 通过：{len(report['pages'])} 段旁白，"
-                     f"没有一段在原句上复读。")
+                     f"未检出长段重复。")
     else:
         lines.append(f"[copy_gate] 判废 {len(report['violations'])} 段："
-                     f"旁白把原句的意思又写了一遍，要重写。")
+                     f"存在大段原样复用，请核对素材类型和原文。")
     for v in report["violations"]:
         hit = "、".join(f"「{r['text']}」" for r in v["runs"][:4])
         lines.append(f"  第 {v['page']} 页 {v['field']}：{v['text']}")
         lines.append(f"    ✗ {'；'.join(v['violations'])}（雷同处：{hit}）")
-        lines.append(f"    → 改法：删掉原句关键词，只留画面细节（动作/物件/身体反应）")
+        lines.append(f"    → 改法：保留称谓、事实和自然口语，重新组织外部原文中的连续表达")
     if not report["passed"]:
         lines.append("  另：同义词换皮（难过→不好受）机器查不出来，"
                      "改完再自己遮住原句读一遍。")

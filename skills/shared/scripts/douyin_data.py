@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import time
 import urllib.error
@@ -43,6 +44,14 @@ API_USER_POSTS = BASE_URL + "/api/v1/douyin/app/v3/fetch_user_post_videos"
 API_COMMENTS = BASE_URL + "/api/v1/douyin/web/fetch_video_comments"
 API_FEED = BASE_URL + "/api/v1/douyin/web/fetch_home_feed"
 API_PROFILE = BASE_URL + "/api/v1/douyin/web/handler_user_profile"
+API_SEC_UID = BASE_URL + "/api/v1/douyin/web/get_sec_user_id"
+
+MOBILE_UA = (
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
+    "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+)
+SEC_UID_RE = re.compile(r"(MS4wLjABAAAA[A-Za-z0-9_\-]+)")
+URL_RE = re.compile(r"https?://[^\s<>\"'，。！？、）】]+")
 
 # 按次计费单价（美元），仅用于提示
 COST_PER_CALL = 0.01
@@ -126,15 +135,123 @@ def _iso(ts) -> str | None:
     return None
 
 
+def resolve_sec_user_id(raw: str, token: str = "") -> str:
+    """从 sec_user_id / 主页长链 / 手机短链 / 整段抖音分享口令中提取 sec_user_id。"""
+    text = (raw or "").strip()
+    if not text:
+        raise SystemExit("缺少博主链接或 sec_user_id")
+
+    # 1) 直接含 sec_user_id（如 MS4wLjABAAAA... 或桌面主页 URL）
+    m = SEC_UID_RE.search(text)
+    if m:
+        return m.group(1)
+
+    # 2) 从分享口令或短链中提取 URL 并跟随跳转（0 费用）
+    um = URL_RE.search(text)
+    if not um:
+        raise SystemExit("未在输入中找到抖音链接或 sec_user_id：%s" % text[:80])
+    target_url = um.group(0).rstrip(".,;!?")
+
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+
+    opener = urllib.request.build_opener(_NoRedirect)
+    cur = target_url
+    for _ in range(4):
+        req = urllib.request.Request(cur, headers={"User-Agent": MOBILE_UA})
+        loc = ""
+        try:
+            with opener.open(req, timeout=15) as resp:
+                loc = resp.headers.get("Location") or ""
+        except urllib.error.HTTPError as e:
+            loc = e.headers.get("Location") or ""
+        except urllib.error.URLError:
+            loc = ""
+        if not loc:
+            break
+        loc = urllib.parse.urljoin(cur, loc)
+        m = SEC_UID_RE.search(loc)
+        if m:
+            return m.group(1)
+        um2 = re.search(r"(?:user/|sec_uid=)([A-Za-z0-9_\-]+)", loc)
+        if um2 and len(um2.group(1)) >= 16:
+            return um2.group(1)
+        cur = loc
+
+    # 3) 兜底：调 TikHub 短链转 sec_user_id 接口
+    if token:
+        try:
+            resp = _http_get(API_SEC_UID, {"url": target_url}, token, timeout=30)
+            d = resp.get("data")
+            if isinstance(d, str) and d.strip():
+                return d.strip()
+            if isinstance(d, dict):
+                cand = d.get("sec_user_id") or d.get("sec_uid") or ""
+                if cand:
+                    return str(cand).strip()
+        except SystemExit:
+            pass
+        except Exception:
+            pass
+
+    raise SystemExit("无法从该链接解析出博主 sec_user_id（请确认是抖音博主主页分享链接）：%s" % target_url)
+
+
+def _pick_image_url(img: dict) -> str:
+    """从抖音图片对象中挑一个最稳的直链（避开 vvic/heic，优先无水印 jpeg/png/webp）。"""
+    def _clean(vals) -> list[str]:
+        if not isinstance(vals, list):
+            return []
+        return [u for u in vals if isinstance(u, str) and u.startswith("http")]
+
+    def _is_unsupported(u: str) -> bool:
+        low = u.lower()
+        return ("vvic" in low) or ("heic" in low) or ("heif" in low)
+
+    def _has_standard_ext(u: str) -> bool:
+        low = u.lower().split("?", 1)[0]
+        return low.endswith((".jpeg", ".jpg", ".png", ".webp"))
+
+    u_list = _clean(img.get("url_list"))
+    d_list = _clean(img.get("download_url_list"))
+
+    # 1) 优先 url_list 中无水印且带标准扩展名（.jpeg/.jpg/.png/.webp）的直链
+    for pool in (u_list, d_list):
+        for u in pool:
+            if not _is_unsupported(u) and _has_standard_ext(u):
+                return u
+    # 2) 次选任意不含 vvic/heic 的链接
+    for pool in (u_list, d_list):
+        for u in pool:
+            if not _is_unsupported(u):
+                return u
+    return (u_list or d_list or [""])[0]
+
+
 def norm_aweme(a: dict) -> dict:
-    """作品对象 → 统一 item 格式。"""
+    """作品对象 → 统一 item 格式（保留原有字段，同时补齐完整配文与图文原图链接）。"""
     aid = str(a.get("aweme_id") or "")
     desc = (a.get("desc") or "").strip()
+    item_title = (a.get("item_title") or a.get("preview_title") or "").strip()
     author = a.get("author") or {}
     stat = a.get("statistics") or {}
     video = a.get("video") or {}
+    music = a.get("music") or {}
     dur = video.get("duration")
     tags = [t.get("cha_name") for t in (a.get("text_extra") or []) if t.get("cha_name")]
+
+    raw_images = a.get("images") or []
+    img_urls = []
+    if isinstance(raw_images, list):
+        for im in raw_images:
+            if isinstance(im, dict):
+                u = _pick_image_url(im)
+                if u:
+                    img_urls.append(u)
+
+    aweme_type = _int_or_none(a.get("aweme_type"))
+    is_photo = bool(img_urls) or aweme_type == 68
 
     return {
         "id": aid,
@@ -154,6 +271,14 @@ def norm_aweme(a: dict) -> dict:
         "_duration_ms": _int_or_none(dur),
         "_tags": tags,
         "_is_top": bool(a.get("is_top")),
+        "_item_title": item_title,
+        "_desc": desc,
+        "_aweme_type": aweme_type,
+        "_is_photo": is_photo,
+        "_is_ads": bool(a.get("is_ads")),
+        "_image_count": len(img_urls),
+        "_images": img_urls,
+        "_music_title": (music.get("title") or "").strip(),
     }
 
 
@@ -366,10 +491,12 @@ def summary(items: list, kind: str, label: str):
 # ── 子命令 ────────────────────────────────────────────────
 def cmd_user(args) -> int:
     token = _load_token()
-    print("采集博主作品：%s（每次调用约 $%.2f）" % (args.sec_user_id, COST_PER_CALL))
-    items = fetch_user_posts(args.sec_user_id, args.limit, token)
-    path = save(items, "user", args.sec_user_id)
-    summary(items, "博主作品", args.sec_user_id)
+    raw_in = (getattr(args, "url", None) or getattr(args, "sec_user_id", None) or "").strip()
+    sec_uid = resolve_sec_user_id(raw_in, token)
+    print("采集博主作品：%s（每次调用约 $%.2f）" % (sec_uid, COST_PER_CALL))
+    items = fetch_user_posts(sec_uid, args.limit, token)
+    path = save(items, "user", sec_uid)
+    summary(items, "博主作品", sec_uid)
     print("已保存：" + str(path))
     if args.push:
         print("写入选题库：%d 条" % push_ideas(items, "采集-抖音博主"))
@@ -418,8 +545,9 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="抖音结构化数据采集（TikHub API）")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    u = sub.add_parser("user", help="博主主页作品列表")
-    u.add_argument("--sec-user-id", required=True, help="博主 sec_user_id（MS4wLjABAAAA...）")
+    u = sub.add_parser("user", help="博主主页作品列表（支持 sec_user_id / 主页长链 / 手机短链口令）")
+    u.add_argument("--sec-user-id", default="", help="博主 sec_user_id 或主页链接/短链口令")
+    u.add_argument("--url", default="", help="博主主页链接或手机分享口令（与 --sec-user-id 二选一）")
     u.add_argument("--limit", type=int, default=0, help="最多抓多少条，0=全部")
     u.add_argument("--json", action="store_true", help="把结果打印到 stdout")
     u.add_argument("--push", action="store_true", help="写入 outputs/_ideas.json 选题库")

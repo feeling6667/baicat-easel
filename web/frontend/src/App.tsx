@@ -52,11 +52,12 @@ function buildTopicPrompt(topic: TopicRef, link: LinkReadResult | null): string 
 
   let body = '';
   const text = (link?.text || '').trim();
-  if (link?.ok && text) {
-    const label = link.transcript
+  const needsBody = link?.kind === 'douyin' || link?.kind === 'youtube';
+  if (link?.ok && text && !link.incomplete && (!needsBody || link.transcript || link.page_texts?.length)) {
+    const label = link.page_texts?.length ? '图文逐页识别稿，需核对错字' : link.transcript
       ? `口播文案（自动转写，可能有同音错字：${link.title || title}）`
       : `原文内容（自动抓取：${link.title || title}）`;
-    body = `\n\n【已从链接读取到的${label}】\n${text.slice(0, 6000)}\n【文案结束】`;
+    body = `\n\n【已从链接读取到的${label}】\n${text}\n【文案结束】`;
   } else if (topic.url) {
     const why = link?.error ? `：${link.error}` : '';
     body = `\n\n（没能自动读到链接里的内容${why}。若上面【素材/标题】本身已含完整故事正文可直接用；若只剩一句空标题且无正文，直接提醒我补正文或换素材，不要凭空脑补编造剧情。）`;
@@ -64,12 +65,10 @@ function buildTopicPrompt(topic: TopicRef, link: LinkReadResult | null): string 
 
   const ask = [
     '',
-    '请严格按以下新版流程执行（不要绕路去调 skill-carousel-planner、social-content 或 copywriting，也不要写长篇大论的赛道评估报告）：',
-    '1. 若素材只有空壳标题且没有真实故事正文，先停下来提示我补素材；若有完整故事正文，立刻用 `viral_pipeline.py ingest` 落盘，再直接跑多模型并发比稿：`arena.py run --dir "<DIR>"`（默认同时调 GLM-5.4 / 豆包 / Qwen4-Max / DeepSeek-V4.1 / AGY-Gemini-4-Neon 五个模型，各自对照 `references/story-examples.md` 5 种味型先写 300-500 字连贯大白话故事，再切 10-16 页分镜并写抖音配文）。',
-    '2. 必须遵守新版排版与反套路红线：P1 封面旁白 25-35 字；人物开口说的话一律只放嘴边气泡框（dialogues），顶部旁白绝不重复写引号台词；图和配文分工不复述；忠于素材真实结局，不瞎编反转、不强行治愈；自动过 `copy_gate` + `structure_gate` 双闸门（V1-V6 结构轮换、零治愈黑名单、零“不是A而是B”反衬式重构）。',
-    '3. 先不要生图、也不要发布。直接把 5 个模型的比稿成绩单（耗时、分配结构、双闸门通过情况、各自优缺点辣评）和各版核心故事/配文摘要整理给我挑选；等我回复“采纳第 X 份”后，再跑 `arena.py pick` 落盘并进入后续生图。',
+    '使用项目内 baicatcha 最新流程，先检查原文是否足够讲述一件事。只有标题、简介或图片缺页就提示我补充。把完整原始正文单独交给 ingest，链接和备注分开处理。',
+    '使用 arena.py run 和当前画像及已选模型。只采用有素材依据的写法，允许局部借鉴、融合或全跳过。先给我完整候选稿、所用依据、新增内容和编辑意见。',
+    '等我采纳后用对应候选 ID 分镜和写配文。先交可编辑稿，等我要求再生图。',
   ].join('\n');
-
   return meta + body + ask;
 }
 
@@ -1045,6 +1044,8 @@ export default function App() {
         return (
           <ArenaPage
             launchPayload={arenaLaunch}
+            profile={selectedPersona || '图文故事'}
+            onLaunchConsumed={() => setArenaLaunch(null)}
             onSendToChat={(prompt) => {
               const ns = createSession(selectedPersona || undefined);
               setSessions((prev) => { const u = [ns, ...prev]; saveSessions(u); return u; });

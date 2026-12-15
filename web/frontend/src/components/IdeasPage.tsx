@@ -216,7 +216,7 @@ export default function IdeasPage({ onUseTopic, onLaunchArena }: IdeasPageProps)
   };
 
   const launchArena = (it: Idea) => {
-    onLaunchArena({ nonce: Date.now(), text: it.title, url: ideaUrl(it) || undefined });
+    onLaunchArena({ nonce: Date.now(), text: it.title, note: it.note, url: ideaUrl(it) || undefined });
   };
 
   return (

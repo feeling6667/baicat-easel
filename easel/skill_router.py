@@ -91,10 +91,8 @@ _TUWEN_STAGES = [
 # 两条分支别混：故事型由 baicatcha 一条龙跑完（它自己会拆页分镜、配文、进队列），
 # 再让它先走 carousel-planner 属于重复做功；知识卡/观点卡才需要先排页再排版。
 # 顺序与 AGENTS.md「图文生产链」（2026-10-31）保持一致，别让模型收到两套排法。
-_TUWEN_STORY_CHAIN = ("skill-carousel-planner（分页结构）→ baicatcha（出图出故事）"
-                      "→ copywriting（配文）→ dbs-title-cover-intro（标题/封面字）"
-                      "→ text-polisher（润色去味）→ skill-quality-gate（自检）"
-                      "→ skill-douyin-upload（发布，发前要用户确认）")
+_TUWEN_STORY_CHAIN = ("baicatcha（核对原文和画像，按素材选用一种、多种、局部技巧或自由讲述；"
+                      "先写完整故事和审稿，要求赛马时等采纳后再分镜与配文；按授权生图，核对成图后交草稿）")
 _TUWEN_CARD_CHAIN = ("skill-carousel-planner（分页结构）→ card-xiaohongshu 或 xhs-note-creator（卡片排版）"
                      "→ copywriting（配文）→ dbs-title-cover-intro（标题/封面字）"
                      "→ text-polisher（润色去味）→ skill-quality-gate（自检）"
@@ -301,7 +299,8 @@ def tuwen_workflow(text: str) -> dict | None:
     # 不能被当成"只写配文"那一环。整条意图优先判。
     if any(word in text for word in ("做成图文", "改成图文", "图文故事", "整条图文",
                                      "整篇图文", "做一篇", "做一条", "出一篇", "出一条")):
-        return {"stage": "整条", "skills": [], "note": ""}
+        story = any(word in text for word in ("图文故事", "手绘故事", "绘本", "baicatcha"))
+        return {"stage": "整条", "skills": [], "note": "", "story": story}
     if _TUWEN_PAGE.search(text):          # 「15 页」「8页」按分页环节算
         for stage, words, skills, note in _TUWEN_STAGES:
             if stage == "分页":
@@ -314,6 +313,8 @@ def tuwen_workflow(text: str) -> dict | None:
 
 def _workflow_hint(flow: dict) -> str:
     if flow["stage"] == "整条":
+        if flow.get("story"):
+            return "〔图文故事工作流〕" + _TUWEN_STORY_CHAIN
         return ("〔图文工作流·内部提示，勿复述〕这是**整条图文**的活，先按形态二选一：\n"
                 f"- 故事/爆款复刻/手绘绘本 → {_TUWEN_STORY_CHAIN}\n"
                 f"- 知识卡/观点卡/清单 → {_TUWEN_CARD_CHAIN}\n"
@@ -345,7 +346,7 @@ def candidate_hint(text: str, limit: int = 5) -> str:
         parts.append(_workflow_hint(flow))
         # 工作流给了唯一路线时，只保留这条线上的字面候选；paper-explainer 那种
         # 靠「图文」两个字沾边的噪音直接不列，免得模型又被 0.23 分的候选带跑。
-        allowed = _TUWEN_RELATED
+        allowed = {"baicatcha"} if flow.get("story") else _TUWEN_RELATED
         rows = [row for row in rows if row["name"] in allowed]
     if not rows:
         if flow:      # 已经有固定路线，不必再让它自己去翻目录

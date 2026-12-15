@@ -34,8 +34,8 @@
          原来那条在国内网络下是 net::ERR_TIMED_OUT，等于设计字体从没真正生效过。 -->
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Easel</title>
-    <!-- 液态玻璃折射（仅 Chrome / Edge）。删掉这一行即可关闭，页面退回普通磨砂玻璃。 -->
-    <script src="./static/liquid-glass.js?v=4" defer></script>
+    <!-- 液态玻璃折射（仅 Chrome / Edge）：在无独立硬解或老 CPU 上叠加多层 SVG 滤镜会显著拖慢界面，默认关闭并退回轻量磨砂玻璃。 -->
+    <!-- <script src="./static/liquid-glass.js?v=4" defer></script> -->
   </head>
   <body>
     <div id="root"></div>

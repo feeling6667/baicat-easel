@@ -145,3 +145,9 @@ def test_tuwen_hint_does_not_offer_noise_skill():
     hint = candidate_hint("帮我做一篇关于原生家庭的图文")
     assert "paper-explainer" not in hint
     assert "skill-carousel-planner" in hint and "baicatcha" in hint
+
+
+def test_story_route_keeps_marketing_out():
+    hint = candidate_hint("请把这段文案做成图文故事")
+    assert "baicatcha" in hint and "自由讲述" in hint
+    assert "skill-carousel-planner" not in hint and "copywriting" not in hint

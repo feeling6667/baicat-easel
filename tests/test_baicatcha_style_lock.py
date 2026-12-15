@@ -115,8 +115,8 @@ def test_prompt_carries_locked_style_and_negative(kind):
     # 风格改由所附参考图锚定；见 2026-10-22 A/B 实测）
     assert "Marla Frazee" not in prompt
     assert "参考图" in prompt
-    assert "铅笔速写线稿打底" in prompt
-    assert "水彩晕染透明上色" in prompt
+    assert "彩色铅笔手绘" in prompt
+    assert "低饱和" in prompt and "欢乐顽皮" not in prompt
     # 关键词正红（两档字体都有）
     assert EMPHASIS_COLOR in prompt
     assert "【文字禁止项】" in prompt and "印刷体/宋体/黑体" in prompt
@@ -272,12 +272,12 @@ def _cast_line(prompt):
     return m.group(1) if m else ""
 
 
-def test_keyword_emphasis_is_two_to_four_words():
+def test_keyword_emphasis_is_optional():
     style = vp._load_locked_style()
     for slot in ("cover", "body"):
-        assert "2-4 个词" in style["typography"][slot]["zh_emphasis"]
+        assert "也可全页不标红" in style["typography"][slot]["zh_emphasis"]
     for kind in ("cover", "content", "cta"):
-        assert "2-4 个词" in vp._build_prompt(style, _page(kind))
+        assert "也可全页不标红" in vp._build_prompt(style, _page(kind))
 
 
 def test_auto_fit_typesetting_present():

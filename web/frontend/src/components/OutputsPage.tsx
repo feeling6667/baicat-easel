@@ -2,9 +2,9 @@ import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import type { CSSProperties } from 'react';
 import {
   fetchOutputs, fetchOutputContent, versionedMediaUrl, thumbUrl, deleteOutput, createOutputFolder, moveOutput,
-  outputDownloadUrl, revealOutput,
+  outputDownloadUrl, revealOutput, pushPhoneDouyinDraft, fetchPhoneDouyinProgress,
 } from '../lib/api';
-import type { OutputNode, OutputMeta } from '../lib/api';
+import type { OutputNode, OutputMeta, PhoneDraftProgress } from '../lib/api';
 import { renderMarkdown } from '../lib/sanitize';
 import { rewriteLocalLinks } from '../lib/linkifyOutputs';
 import {
@@ -130,6 +130,46 @@ export default function OutputsPage({ jumpPath, onJumpHandled }: OutputsPageProp
   const [moveDest, setMoveDest] = useState('');
   const [busy, setBusy] = useState(false);
   const [toast, setToast] = useState('');
+  const [phoneProgress, setPhoneProgress] = useState<PhoneDraftProgress | null>(null);
+  const [phoneBusy, setPhoneBusy] = useState(false);
+  const phonePollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  const stopPhonePoll = useCallback(() => {
+    if (phonePollRef.current) {
+      clearInterval(phonePollRef.current);
+      phonePollRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => () => stopPhonePoll(), [stopPhonePoll]);
+
+  const sendToPhoneDouyin = async (targetPath: string, label: string, e?: React.MouseEvent) => {
+    e?.stopPropagation();
+    if (phoneBusy) return;
+    setPhoneBusy(true);
+    setPhoneProgress({ state: 'running', step: 'starting', detail: `正在准备推送「${label}」到手机抖音草稿箱…` });
+    try {
+      await pushPhoneDouyinDraft({ path: targetPath });
+      stopPhonePoll();
+      phonePollRef.current = setInterval(() => {
+        fetchPhoneDouyinProgress().then((p) => {
+          setPhoneProgress(p);
+          if (p.state === 'success' || p.state === 'error' || (!p.running && p.state === 'idle')) {
+            stopPhonePoll();
+            setPhoneBusy(false);
+            if (p.state === 'success') setToast(p.detail || '已存入手机抖音草稿箱');
+          }
+        }).catch(() => { /* retry next tick */ });
+      }, 1200);
+    } catch (err) {
+      setPhoneBusy(false);
+      setPhoneProgress({
+        state: 'error',
+        step: 'error',
+        detail: err instanceof Error ? err.message : '推送失败，请确认手机已连接电脑',
+      });
+    }
+  };
 
   // —— 图片灯箱：同文件夹内左右滑动浏览 ——
   const [viewer, setViewer] = useState<{ list: OutputNode[]; index: number } | null>(null);
@@ -409,10 +449,24 @@ export default function OutputsPage({ jumpPath, onJumpHandled }: OutputsPageProp
           <div className="gcard-name" title={m?.title || d.name}>
             {!m && <IconFolder size={13} />} {m?.title || d.name}
           </div>
-          <div className="gcard-sub" style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
-            {m?.platform && <span style={badge}>{m.platform}</span>}
-            {m?.status && <span style={statusBadge(m.status)}>{STATUS_LABEL[m.status] || m.status}</span>}
-            <span>{d.fileCount ?? 0} 个文件</span>
+          <div className="gcard-sub" style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', justifyContent: 'space-between' }}>
+            <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+              {m?.platform && <span style={badge}>{m.platform}</span>}
+              {m?.status && <span style={statusBadge(m.status)}>{STATUS_LABEL[m.status] || m.status}</span>}
+              <span>{d.fileCount ?? 0} 个文件</span>
+            </div>
+            {(d.fileCount ?? 0) > 0 && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                style={{ padding: '2px 8px', fontSize: 11, height: 'auto' }}
+                disabled={phoneBusy}
+                title="把这套作品的图片/视频与文案自动存入已连接安卓手机的抖音草稿箱（绝不公开发布）"
+                onClick={(e) => void sendToPhoneDouyin(d.path, m?.title || d.name, e)}
+              >
+                📱 手机草稿
+              </button>
+            )}
           </div>
         </div>
       </div>
@@ -459,7 +513,17 @@ export default function OutputsPage({ jumpPath, onJumpHandled }: OutputsPageProp
               : `${dirs.length} 个文件夹 · ${files.length} 个文件（可继续点开子文件夹）`}
           </p>
         </div>
-        <div style={{ display: 'flex', gap: 8, flexShrink: 0 }}>
+        <div style={{ display: 'flex', gap: 8, flexShrink: 0, flexWrap: 'wrap' }}>
+          {stack.length > 0 && (
+            <button
+              className="btn btn-sm btn-primary"
+              disabled={phoneBusy}
+              title="通过 USB / 安卓投屏自动把本作品的图片/视频和 copy.md 文案存入手机抖音草稿箱（绝不公开发布）"
+              onClick={() => void sendToPhoneDouyin(stack.join('/'), projectMeta?.title || stack[stack.length - 1])}
+            >
+              {phoneBusy ? '📱 推送中…' : '📱 发到手机抖音草稿箱'}
+            </button>
+          )}
           {stack.length > 0 && (
             <button className="btn btn-sm" title="把当前文件夹打包成 zip 下载"
               onClick={() => { triggerDownload(stack.join('/')); setToast(`正在打包下载「${stack[stack.length - 1]}」…`); }}>
@@ -474,6 +538,35 @@ export default function OutputsPage({ jumpPath, onJumpHandled }: OutputsPageProp
       </div>
 
       {treeError && <div className="notice-error">{treeError}</div>}
+
+      {phoneProgress && phoneProgress.state !== 'idle' && (
+        <div
+          className={phoneProgress.state === 'error' ? 'notice-error' : 'panel'}
+          style={{
+            marginBottom: 12,
+            padding: '10px 14px',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 12,
+            borderRadius: 10,
+          }}
+        >
+          <div style={{ fontSize: 13 }}>
+            <strong>
+              {phoneProgress.state === 'running'
+                ? '📱 正在发送到手机抖音草稿箱…'
+                : phoneProgress.state === 'success'
+                  ? '✅ 已存入手机抖音草稿箱'
+                  : '❌ 手机草稿推送失败'}
+            </strong>
+            <span style={{ marginLeft: 8, color: 'var(--text-secondary)' }}>{phoneProgress.detail}</span>
+          </div>
+          {phoneProgress.state !== 'running' && (
+            <button type="button" className="btn btn-sm" onClick={() => setPhoneProgress(null)}>关闭</button>
+          )}
+        </div>
+      )}
 
       {/* 项目主题标签（进入项目根时展示） */}
       {atProjectRoot && projectMeta?.tags && projectMeta.tags.length > 0 && (

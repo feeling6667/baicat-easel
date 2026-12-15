@@ -497,6 +497,8 @@ export interface LinkReadResult {
   /** 口播转写（视频类才有） */
   transcript?: string;
   transcript_source?: string;
+  page_texts?: string[];
+  incomplete?: boolean;
   cli_auth_required?: boolean;
   video_attachment?: UploadedFile;
   /** 最终交给模型的正文：有转写用转写，否则用简介/网页正文 */
@@ -948,6 +950,54 @@ export function submitPublishSms(platform: string, code: string): Promise<{ ok: 
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ code }),
   });
+}
+
+export interface PhoneDevice {
+  serial: string;
+  brand: string;
+  model: string;
+  android: string;
+  hasDouyin: boolean;
+}
+
+export interface PhoneDraftProgress {
+  running?: boolean;
+  state: 'idle' | 'running' | 'success' | 'error';
+  step: string;
+  detail: string;
+  total?: number;
+  done?: number;
+  updatedAt?: number;
+  result?: {
+    ok: boolean;
+    device: string;
+    mediaCount: number;
+    title: string;
+    message: string;
+  };
+}
+
+export function fetchPhoneDraftStatus(): Promise<{ ok: boolean; running: boolean; devices: PhoneDevice[]; progress: PhoneDraftProgress }> {
+  return request('/api/phone-draft/status');
+}
+
+export function pushPhoneDouyinDraft(payload: {
+  path?: string;
+  media?: string[];
+  title?: string;
+  body?: string;
+  tags?: string;
+  serial?: string;
+}): Promise<{ ok: boolean; async: boolean; message: string }> {
+  return request('/api/phone-draft/douyin', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function fetchPhoneDouyinProgress(): Promise<PhoneDraftProgress> {
+  return request('/api/phone-draft/douyin/progress');
 }
 
 export function startLogin(platform: string): Promise<LoginStart> {
@@ -1658,6 +1708,7 @@ export interface ArenaModelOption {
 }
 
 export interface ArenaConfigResp {
+  story_editor?: boolean;
   selected: string[];
   available: ArenaModelOption[];
   magpie_error?: string | null;
@@ -1679,7 +1730,20 @@ export interface ArenaCandidatePage {
   dialogues?: { speaker?: string; text?: string }[];
 }
 
+export type StorySource = 'own' | 'submission' | 'external' | 'fiction';
+
 export interface ArenaCandidate {
+  candidate_id: string;
+  picked?: boolean;
+  layout_review?: { summary: string; issues?: NonNullable<ArenaCandidate['review']>['issues'] };
+  layout_warnings?: string[];
+  copy_check?: { passed: boolean; messages: string[] };
+  review?: {
+    model: string;
+    verdict: 'pass' | 'revise' | 'pending';
+    summary: string;
+    issues: { where: string; quote: string; problem: string; suggestion: string }[];
+  };
   index: number;
   model: string;
   assigned_tag: string;
@@ -1700,6 +1764,8 @@ export interface ArenaCandidate {
     flavor?: string;
     opening_style?: string;
     full_story?: string;
+    note?: string;
+    additions?: string[];
     storyboard?: {
       topic?: string;
       structure_tag?: string;
@@ -1722,6 +1788,14 @@ export interface ArenaStatusResp {
   source: string;
   source_url?: string;
   candidates: ArenaCandidate[];
+  source_origin?: string;
+  source_type?: StorySource;
+  note?: string;
+  profile?: string;
+  plan?: {
+    focus?: string;
+    matches?: { id: string; name: string; use: string; level: string; evidence: string[] }[];
+  };
 }
 
 export function fetchArenaConfig(): Promise<ArenaConfigResp> {
@@ -1740,11 +1814,19 @@ export function fetchArenaHistory(): Promise<{ items: ArenaHistoryItem[] }> {
   return request('/api/arena/history');
 }
 
-export function runArena(text: string, models: string[], sourceUrl?: string): Promise<{ ok: boolean; dir_name: string; models: string[] }> {
+export function saveStoryFeedback(dir_name: string, candidate: ArenaCandidate, kind: 'approved' | 'rejected', note: string) {
+  return request('/api/arena/feedback', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ dir_name, index: candidate.index, candidate_id: candidate.candidate_id, kind, note }),
+  });
+}
+
+export function runArena(text: string, models: string[], sourceUrl?: string,
+  options?: { source_type: StorySource; profile: string; note: string; from_idea: boolean; source_origin?: string }): Promise<{ ok: boolean; dir_name: string; models: string[] }> {
   return request('/api/arena/run', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ text, models, source_url: sourceUrl || '' }),
+    body: JSON.stringify({ text, models, source_url: sourceUrl || '', ...options }),
   });
 }
 
@@ -1755,7 +1837,7 @@ export function fetchArenaStatus(dirName: string): Promise<ArenaStatusResp> {
 export function pickArenaCandidate(
   dirName: string,
   index: number,
-  opts?: { platform?: 'douyin' | 'xiaohongshu'; skip_structure_gate?: boolean },
+  opts?: { platform?: 'douyin' | 'xiaohongshu'; skip_structure_gate?: boolean; candidate_id?: string },
 ): Promise<{ ok: boolean; returncode: number; dir_name: string; output: string }> {
   return request('/api/arena/pick', {
     method: 'POST',
@@ -1764,6 +1846,7 @@ export function pickArenaCandidate(
       dir_name: dirName,
       index,
       platform: opts?.platform || 'douyin',
+      candidate_id: opts?.candidate_id,
       skip_structure_gate: opts?.skip_structure_gate === true,
     }),
   });

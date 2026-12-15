@@ -19,10 +19,10 @@
 判断标准只看**产物形态**：用户要的是「一篇多页的图文故事／故事卡片」。用户的主阵地在**抖音**，默认按抖音图文做，不是小红书。
 
 - 触发（默认走 `baicatcha`，不要用别的技能顶替）：生成图文故事 / 做一篇图文故事 / 抖音图文 / 抖音图文故事 / 写个图文故事 / 手绘图文 / 绘本风故事 / 爆款改图文 / 复刻这条爆款做图文 / 把这段文案做成图文故事 / 把这条视频做成图文故事。
-- 该技能内建：FB-060 绘本水彩风格锁、封面手写马克笔粗楷体／正文乐米蜡笔体（正文逐字同大、不设大标题）、关键词正红 2-4 词、人物跨页一致性锁、字号实测自检 `textcheck`、进发布队列（draft）。
+- 该技能使用 FB-060 复古彩铅、封面手写马克笔粗楷体、正文乐米蜡笔体。关键词按需标红，角色跨页一致，神态和光线随情节变化。
 - 平台：`copy` / `enqueue` 默认 `--platform douyin`（标题 ≤30 字、话题 ≤5 个）；要投小红书才显式传 `--platform xiaohongshu`（标题 ≤20 字、话题 ≤10 个）。图片规格两平台相同（1080×1440，3:4）。
 - 发布：抖音走 `skill-douyin-upload`（`douyin_publish.py`，支持视频与图文）；用户的抖音数据用 `skill-douyin-data`。
-- **整链 vs 单点（最容易犯错的一条）**：`baicatcha` 只在用户要**一整篇成品图文故事**时用——从输入到出图到配文到进队列跑完整条。用户只要其中一环时**不许拿 baicatcha 顶**，改报那个单点技能的名字：只要标题／封面字 → `dbs-title-cover-intro`（3.1 起标题公式已并入这里）；只要配文／正文文案 → `copywriting`；只要润色 → `text-polisher`；只要生图／配图 → `ai-image-gen`；只要改尺寸水印 → `image-editing`；只要发布上传 → `skill-douyin-upload`；只要数据／评论 → `skill-douyin-data` / `skill-my-account`；只要复盘／打分 → `skill-content-postmortem` / `skill-post-scorer`；只要合规检查 → `dbs-content-risk-check` / `skill-quality-gate`。已经出过图、这轮只是改其中一页的文案，也走对应的单点技能，别整链重跑。
+- **整链 vs 单点**：整篇故事用 `baicatcha`。故事续改、配文、分镜和已有稿件生图沿用本篇原文、画像、编辑要求与产物目录，只处理指定环节。单独要营销标题、润色、独立配图分别用 `dbs-title-cover-intro`、`text-polisher`、`ai-image-gen`。尺寸水印用 `image-editing`。发布、数据、复盘和合规按各自专项技能执行。
 - 不要替代：只说「改写成小红书／多平台文案」→ `skill-content-repurposing`；只要「渲成卡片」→ `card-xiaohongshu`；只要「视频转文章」→ `video-to-article`。
 - 风格与字体已写死，不接受在对话里临时换风格／换字体；要改只能改 `skills/builtin/baicatcha/assets/fb060-frazee.json`。
 
@@ -32,7 +32,7 @@
 
 整篇图文按原素材的关键事件和实际结果分页；下列环节是分工，不是叙事模板。分页、标题、配文技能不能强加互动末页、反转或金句。制作请求默认只交图文草稿：中途不要求挑大纲、结局或逐页批准；沿用用户已授权且可核实费用边界的生图路线，无授权、超预算或素材确实缺失才停。未明确批准发布时不上传。用户从任意一环切入就只做那一环：
 
-- **轨道 A · 图文故事（默认主线）**：直接由 `baicatcha` 一条龙完成（拆解 → 整篇故事稿 → 切页分镜 + 双闸门 → 生图 → 抖音配文 → 进发布队列），需要去 AI 味润色接 `text-polisher`，发布走 `skill-douyin-upload`。**不要先调干货向的 `skill-carousel-planner` 或卖货向的 `copywriting`，避免干货模板与故事反套路闸门打架。**
+- **轨道 A · 图文故事**：使用项目内 baicatcha，核对原文和当前画像，用 references/story-methods.json 按原文依据选择写法。可以采用一种或多种，仅借局部技巧，或自由讲述。外部作品独立组织表达，保留原有口语。完整故事先审稿，赛马时让用户挑稿，再切页写配文和按授权生图。稿件修改后核对受影响的页。
 - **轨道 B · 干货清单 / 知识卡片 / 营销图文**：才走 `skill-carousel-planner` → `card-xiaohongshu` / `xhs-note-creator` → `copywriting` → `dbs-title-cover-intro` → `text-polisher` → `skill-quality-gate` → `skill-douyin-upload`。
 
 **四处最容易混的分工，先判定再挑技能（选错比不用更糟）：**
@@ -40,7 +40,7 @@
 1. **出图四选一，按产物形态分**——有故事线、多页叙事 → `baicatcha`；知识卡／清单／干货卡片 → `card-xiaohongshu`；普通笔记、不确定 → `xhs-note-creator`；只要一张配图 → `ai-image-gen`。
 2. **文案三入口**——卖货转化 → `copywriting`；涨粉互动、多平台通用 → `social-content`；指定说服框架（PAS/AIDA/BAB）→ `post-formatter`。
 3. **改稿和诊断是两件事**——要动手改 → `text-polisher`（自带去 AI 味）；只想看诊断 → `dbs-ai-check`（AI 味）、`dbs-resonate`（找共鸣断点，只给删改建议不动稿）。用户说「太像 AI 了帮我改」是改稿，说「有没有 AI 味」是诊断。
-4. **开头钩子只留一个**——图文故事用 `skill-hook-generator`；短视频口播的开头用 `dbs-title-cover-intro` 的开头模块，图文线不要用它。
+4. **开头钩子按需使用**。故事顺着原事起笔。用户明确要做钩子时再调用 `skill-hook-generator`，短视频口播开头用 `dbs-title-cover-intro`。
 
 **按需技能**（不进上面那条链，用户点名或明显对口时才用）：
 

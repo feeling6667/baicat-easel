@@ -8183,6 +8183,174 @@ async def api_publish(platform: str, req: PublishRequest):
             'detail': detail}
 
 
+# ---------------------------------------------------------------------------
+# Android 手机直推抖音本地草稿箱（ADB + uiautomator2，兼容「安卓投屏」）
+# ---------------------------------------------------------------------------
+_PHONE_DRAFT_LOCK = threading.Lock()
+_PHONE_DRAFT_RUNNING = False
+_PHONE_DRAFT_STATUS_FILE = PUBLISH_DIR / "phone-douyin.json"
+
+
+class PhoneDouyinDraftRequest(BaseModel):
+    path: str = ""
+    media: list[str] = []
+    title: str = ""
+    body: str = ""
+    tags: str = ""
+    serial: str = ""
+
+
+def _read_phone_draft_progress() -> dict:
+    if not _PHONE_DRAFT_STATUS_FILE.is_file():
+        return {"state": "idle", "step": "", "detail": ""}
+    try:
+        data = json.loads(_PHONE_DRAFT_STATUS_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return data
+    except Exception:
+        pass
+    return {"state": "idle", "step": "", "detail": ""}
+
+
+def _check_phone_devices_sync() -> list[dict]:
+    script = SHARED_SCRIPTS / "phone_douyin_draft.py"
+    if not script.is_file():
+        return []
+    proc = subprocess.run(
+        [sys.executable, str(script), "check"],
+        cwd=str(PROJECT_ROOT),
+        env={**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"},
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=15,
+    )
+    if proc.returncode != 0:
+        return []
+    try:
+        data = json.loads((proc.stdout or "").strip())
+        return data.get("devices") or [] if isinstance(data, dict) else []
+    except ValueError:
+        return []
+
+
+@app.get("/api/phone-draft/status")
+async def api_phone_draft_status():
+    """检测通过 USB / 安卓投屏连接的安卓手机及当前推送进度。"""
+    devices = await asyncio.to_thread(_check_phone_devices_sync)
+    progress = _read_phone_draft_progress()
+    return {
+        "ok": True,
+        "running": _PHONE_DRAFT_RUNNING,
+        "devices": devices,
+        "progress": progress,
+    }
+
+
+@app.get("/api/phone-draft/douyin/progress")
+async def api_phone_douyin_progress():
+    """轮询手机抖音草稿箱推送进度。"""
+    progress = _read_phone_draft_progress()
+    return {"running": _PHONE_DRAFT_RUNNING, **progress}
+
+
+@app.post("/api/phone-draft/douyin")
+async def api_phone_douyin_draft(req: PhoneDouyinDraftRequest):
+    """把内容库项目或发布中心素材异步推送到手机抖音本地草稿箱（绝不公开发布）。"""
+    global _PHONE_DRAFT_RUNNING
+    script = SHARED_SCRIPTS / "phone_douyin_draft.py"
+    if not script.is_file():
+        raise HTTPException(500, "缺少手机草稿推送脚本 skills/shared/scripts/phone_douyin_draft.py")
+
+    cmd = [sys.executable, str(script), "push", "--status-file", str(_PHONE_DRAFT_STATUS_FILE)]
+    work_dir: Path | None = None
+    if req.path.strip():
+        target = _safe_output_target(req.path.strip())
+        if target.is_file():
+            target = target.parent
+        # If user clicked inside `viral-xxx/images`, resolve up to project root when parent has copy.md/work/
+        if target.name.lower() in ("images", "video", "videos") and target.parent != OUTPUTS_DIR:
+            if (target.parent / "copy.md").is_file() or (target.parent / "post.md").is_file() or (target.parent / "work").is_dir():
+                target = target.parent
+        if not target.is_dir():
+            raise HTTPException(400, "作品目录不存在")
+        work_dir = target
+        cmd += ["--dir", str(work_dir)]
+
+    imgs, vids = [], []
+    for rel in req.media or []:
+        full = _safe_output_path(rel)
+        if full.suffix.lower() in VIDEO_EXTS:
+            vids.append(str(full))
+        else:
+            imgs.append(str(full))
+    if imgs:
+        cmd += ["--images", ",".join(imgs)]
+    elif vids:
+        cmd += ["--video", vids[0]]
+
+    if not work_dir and not imgs and not vids:
+        raise HTTPException(400, "请先选择内容库项目或附带图片/视频")
+
+    if req.title.strip():
+        cmd += ["--title", req.title.strip()]
+    if req.body.strip():
+        cmd += ["--content", req.body.strip()]
+    if req.tags.strip():
+        cmd += ["--tags", req.tags.strip()]
+    if req.serial.strip():
+        cmd += ["--serial", req.serial.strip()]
+
+    with _PHONE_DRAFT_LOCK:
+        if _PHONE_DRAFT_RUNNING:
+            raise HTTPException(409, "已有手机抖音草稿推送正在进行中，请稍候完成后再试")
+        _PHONE_DRAFT_RUNNING = True
+        PUBLISH_DIR.mkdir(parents=True, exist_ok=True)
+        _PHONE_DRAFT_STATUS_FILE.write_text(
+            json.dumps({"state": "running", "step": "starting", "detail": "正在连接手机…", "updatedAt": int(time.time())}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+
+    def _worker() -> None:
+        global _PHONE_DRAFT_RUNNING
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(PROJECT_ROOT),
+                env={**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"},
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=360,
+            )
+            cur = _read_phone_draft_progress()
+            if proc.returncode != 0 and cur.get("state") != "error":
+                err = (proc.stderr or proc.stdout or "推送失败").strip().splitlines()
+                msg = err[-1][:300] if err else f"exit {proc.returncode}"
+                _PHONE_DRAFT_STATUS_FILE.write_text(
+                    json.dumps({"state": "error", "step": "error", "detail": msg, "updatedAt": int(time.time())}, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+        except subprocess.TimeoutExpired:
+            _PHONE_DRAFT_STATUS_FILE.write_text(
+                json.dumps({"state": "error", "step": "error", "detail": "推送超时（6 分钟），请在投屏画面检查手机状态", "updatedAt": int(time.time())}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+        except Exception as error:
+            _PHONE_DRAFT_STATUS_FILE.write_text(
+                json.dumps({"state": "error", "step": "error", "detail": str(error), "updatedAt": int(time.time())}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+        finally:
+            with _PHONE_DRAFT_LOCK:
+                _PHONE_DRAFT_RUNNING = False
+
+    threading.Thread(target=_worker, name="phone-douyin-draft", daemon=True).start()
+    return {"ok": True, "async": True, "message": "已开始向手机抖音草稿箱推送，可在安卓投屏窗口实时查看…"}
+
+
 class ProfileBuildRequest(BaseModel):
     name: str
     form: dict
@@ -8949,8 +9117,8 @@ async def api_douyin_cli_login_complete():
 
 
 # ---- 选题链接 → 文案 ----
-# 选题库点「做内容」与对话「爆款拆解」先走这里：抖音优先走官方 CLI 免费拿口播，
-# 缺失时 TikHub 补数据/热评或用本地 faster-whisper 转写，需要看原片时留存视频给多模态模型。
+# 选题库点「做内容」与对话「爆款拆解」先走这里：抖音默认走 TikHub 取元数据/热评 + 本地 faster-whisper
+# 免费转写口播，需要看原片时留存小体积视频给支持视频的多模态模型。
 class LinkReadRequest(BaseModel):
     url: str
     asr: bool = True       # false = 只取标题/简介/正文，不跑语音转写（快）
@@ -8958,7 +9126,7 @@ class LinkReadRequest(BaseModel):
     comments: int = 0      # >0 时顺带抓高赞评论（最多 30 条）
     model: str | None = None
     with_stats: bool = True
-    prefer_cli: bool = True
+    prefer_cli: bool = False
     keep_video: bool = False
     session_id: str | None = None
 
@@ -9031,7 +9199,9 @@ async def api_link_read(req: LinkReadRequest):
         cmd.extend(["--comments", str(min(int(req.comments), 30))])
     if not req.with_stats:
         cmd.append("--no-stats")
-    if not req.prefer_cli:
+    if req.prefer_cli:
+        cmd.append("--use-cli")
+    else:
         cmd.append("--no-cli")
     if req.model and req.model.strip() in {"tiny", "base", "small", "medium", "large-v3"}:
         cmd.extend(["--model", req.model.strip()])
@@ -9081,6 +9251,8 @@ async def api_link_read(req: LinkReadRequest):
 
 
 # ---- 多模型赛马（工作台固定入口 · 可自选模型 + 并发比稿 + 一键采纳）----
+from skills.builtin.baicatcha.scripts import arena_store
+
 ARENA_CONFIG_FILE = OUTPUTS_DIR / "_arena_config.json"
 ARENA_SCRIPT = PROJECT_ROOT / "skills" / "builtin" / "baicatcha" / "scripts" / "arena.py"
 VIRAL_SCRIPT = PROJECT_ROOT / "skills" / "builtin" / "baicatcha" / "scripts" / "viral_pipeline.py"
@@ -9137,14 +9309,47 @@ class ArenaConfigReq(BaseModel):
 class ArenaRunReq(BaseModel):
     text: str
     models: list[str] = []
-    source_url: str = ""
+    source_url: str = ''
+    note: str = ''
+    profile: str = '图文故事'
+    source_type: str = Field(default='external', pattern='^(external|own|submission|fiction)$')
+    source_origin: str = ''
+    from_idea: bool = False
 
 
 class ArenaPickReq(BaseModel):
     dir_name: str
+    candidate_id: str = ''
     index: int
     platform: str = "douyin"
     skip_structure_gate: bool = False
+
+
+class ArenaFeedbackReq(BaseModel):
+    dir_name: str
+    index: int
+    candidate_id: str
+    kind: str = Field(pattern='^(approved|rejected)$')
+    note: str = ''
+
+
+@app.post('/api/arena/feedback')
+async def api_arena_feedback(req: ArenaFeedbackReq):
+    if not re.fullmatch(r'viral-[a-zA-Z0-9_-]+', req.dir_name):
+        raise HTTPException(400, '无效的故事目录')
+    out = OUTPUTS_DIR / req.dir_name
+    arena = out / 'arena'
+    try:
+        row = arena_store.resolve(arena, req.index, req.candidate_id)
+        meta = arena_store.read_json(arena / 'meta.json', {})
+        story = (row.get('data') or {}).get('full_story') or ''
+        if req.kind == 'rejected' and not req.note.strip():
+            raise ValueError('请写下希望避免的问题。')
+        arena_store.remember(PROJECT_ROOT, meta.get('profile') or '图文故事', req.kind,
+                             (out / 'source.txt').read_text(encoding='utf-8-sig'), story, req.note.strip())
+    except (OSError, ValueError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {'ok': True}
 
 
 @app.get("/api/arena/config")
@@ -9169,6 +9374,7 @@ async def api_arena_config_get():
         "selected": selected,
         "available": available,
         "magpie_error": err,
+        "story_editor": True,
     }
 
 
@@ -9192,7 +9398,7 @@ async def api_arena_history():
             snippet = ""
             if src_p.is_file():
                 snippet = src_p.read_text(encoding="utf-8-sig", errors="ignore").strip().replace("\n", " ")[:70]
-            cands = list((d / "arena").glob("cand_*.json"))
+            cands = list(arena_store.current_batch(d / 'arena').glob('cand_*.json'))
             job = _ARENA_JOBS.get(d.name)
             rows.append({
                 "dir_name": d.name,
@@ -9207,8 +9413,29 @@ async def api_arena_history():
 @app.post("/api/arena/run")
 async def api_arena_run(req: ArenaRunReq):
     text = (req.text or "").strip()
+    source_url = req.source_url.strip() or _extract_link_url(text)
+    origin = req.source_origin.strip() or '粘贴正文'
+    if not _valid_persona_name(req.profile):
+        raise HTTPException(400, '画像无效')
+    if source_url and (req.from_idea or not text or text == source_url or _extract_link_url(text)):
+        result = await api_link_read(LinkReadRequest(url=source_url))
+        body = str(result.get('text') or '').strip()
+        usable = result.get('ok') and body and not result.get('incomplete')
+        if result.get('kind') in ('douyin', 'youtube'):
+            usable = usable and (result.get('transcript') or result.get('page_texts'))
+        provided = text.replace(source_url, '').strip()
+        if result.get('incomplete'):
+            raise HTTPException(400, result.get('error') or '链接内容不完整，请粘贴完整正文后重新比稿。')
+        if usable:
+            origin = ('图文逐页识别' if result.get('page_texts') else '口播转写' if result.get('transcript') else '网页正文')
+            text = body
+        elif provided and (req.source_type == 'fiction' or not req.from_idea):
+            origin = '链接缺正文，使用手动提供的文字'
+            text = provided
+        else:
+            raise HTTPException(400, result.get('error') or '链接只读到了简介，请补充原文。')
     if not text:
-        raise HTTPException(400, "请先粘贴素材文本或链接")
+        raise HTTPException(400, '请提供故事素材或链接')
     models = [str(m).strip() for m in req.models if str(m).strip()] if req.models else _read_arena_models()
     if not models:
         raise HTTPException(400, "请至少勾选 1 个模型")
@@ -9220,7 +9447,8 @@ async def api_arena_run(req: ArenaRunReq):
     try:
         ing = await asyncio.to_thread(
             subprocess.run,
-            [sys.executable, str(VIRAL_SCRIPT), "ingest", "--input-file", str(tmp_in)],
+            [sys.executable, str(VIRAL_SCRIPT), 'ingest', '--input-file', str(tmp_in), '--branch', 'text',
+             '--kind', req.source_type, '--profile', req.profile],
             cwd=str(PROJECT_ROOT), env=_proxy_env(),
             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
         )
@@ -9242,15 +9470,10 @@ async def api_arena_run(req: ArenaRunReq):
     dir_name = out_dir.name
     arena_dir = out_dir / "arena"
     arena_dir.mkdir(parents=True, exist_ok=True)
-    src_url = (req.source_url or "").strip()
-    if not src_url:
-        m_url = re.search(r"https?://[^\s\u4e00-\u9fff\"'<>]+", text)
-        if m_url:
-            src_url = m_url.group(0)
-    (arena_dir / "meta.json").write_text(
-        json.dumps({"models": models, "source_url": src_url, "started_at": int(time.time())}, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    arena_store.write_file(arena_dir / 'meta.json', {
+        'models': models, 'source_url': source_url, 'started_at': int(time.time()),
+        'source_origin': origin, 'profile': req.profile, 'source_type': req.source_type, 'note': req.note,
+    })
 
     job = {"dir_name": dir_name, "models": models, "running": True, "error": "", "started_at": time.time()}
     _ARENA_JOBS[dir_name] = job
@@ -9296,13 +9519,19 @@ async def api_arena_status(dir_name: str):
     if not models and job:
         models = list(job.get("models") or [])
 
-    cands: list[dict] = []
-    for p in sorted(arena_dir.glob("cand_*.json")):
-        try:
-            cands.append(json.loads(p.read_text(encoding="utf-8-sig")))
-        except Exception:
-            pass
-    cands.sort(key=lambda x: int(x.get("index", 0)))
+    folder = arena_store.current_batch(arena_dir)
+    cands = arena_store.candidates(folder)
+    meta = arena_store.read_json(meta_p, {})
+    plan = arena_store.read_json(folder / 'plan.json', {})
+    manifest = arena_store.read_json(out_dir / 'manifest.json', {})
+    chosen = manifest.get('candidate_id')
+    for cand in cands:
+        if cand['candidate_id'] == chosen and cand.get('data'):
+            for field in ('storyboard', 'copy'):
+                cand['data'][field] = arena_store.read_json(out_dir / 'work' / (field + '.json'), {})
+            cand['picked'] = True
+            cand['layout_review'] = manifest.get('editor_review')
+            cand['layout_warnings'] = (manifest.get('structure_gate') or {}).get('warnings', [])
 
     src_text = ""
     if (out_dir / "source.txt").is_file():
@@ -9335,6 +9564,8 @@ async def api_arena_status(dir_name: str):
         "models": models,
         "source": src_text,
         "source_url": source_url,
+        'source_origin': meta.get('source_origin', '原始素材'), 'source_type': meta.get('source_type', 'external'),
+        'plan': plan, 'note': meta.get('note', ''), 'profile': meta.get('profile') or '图文故事',
         "candidates": cands,
     }
 
@@ -9351,11 +9582,13 @@ async def api_arena_pick(req: ArenaPickReq):
         "--dir", str(out_dir), "--index", str(req.index),
         "--platform", req.platform if req.platform in ("douyin", "xiaohongshu") else "douyin",
     ]
+    if req.candidate_id:
+        cmd.extend(['--candidate-id', req.candidate_id])
     if req.skip_structure_gate:
-        cmd.append("--skip-structure-gate")
+        cmd.append('--skip-structure-gate')
     r = await asyncio.to_thread(
         subprocess.run, cmd, cwd=str(PROJECT_ROOT), env=_proxy_env(),
-        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=750,
     )
     output = ((r.stdout or "") + "\n" + (r.stderr or "")).strip()
     return {

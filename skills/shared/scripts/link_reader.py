@@ -149,9 +149,10 @@ def _load_cache(
         return None
     if data.get("cli_auth_required") and not data.get("transcript"):
         return None
-    # 上次只拿到简介、这次要口播：当作没缓存，重新读
-    if want_asr and data.get("kind") in ("douyin", "youtube") and not data.get("transcript"):
-        return None
+    # 图文正文和视频口播都可以复用，残缺的图文下次重新识别。
+    if want_asr and data.get('kind') in ('douyin', 'youtube'):
+        if not (data.get('transcript') or data.get('page_texts')) or data.get('incomplete'):
+            return None
     # 上次未走 TikHub（无 stats）、这次需要 stats：当作没缓存，重新读
     if want_stats and data.get("kind") == "douyin" and not data.get("stats"):
         return None
@@ -436,13 +437,46 @@ def _douyin_cli_video_text(aweme_id: str) -> tuple[str, str, bool]:
     return "", _short(msg or code or f"CLI 退出码 {proc.returncode}", 120), False
 
 
+def _slide_text(images: list, out: dict) -> dict:
+    from concurrent.futures import ThreadPoolExecutor
+    from douyin_data import _pick_image_url
+    from story_ocr import recognize
+
+    out.pop('transcript', None)
+    out['text'] = ''
+    out['image_count'] = len(images)
+    with tempfile.TemporaryDirectory(prefix='story-pages-') as tmp:
+        def download(item):
+            index, image = item
+            path = Path(tmp) / f'{index}.jpg'
+            url = _pick_image_url(image) if isinstance(image, dict) else ''
+            if url and not _download(url, path, max_seconds=30):
+                return path
+            return None
+
+        try:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                files = list(pool.map(download, enumerate(images)))
+            texts = iter(recognize([p for p in files if p]))
+            pages = [next(texts) if path else '' for path in files]
+        except (ValueError, ImportError, OSError, subprocess.SubprocessError) as exc:
+            out.update(ok=False, incomplete=True, error='图文识别失败，请补充正文。' + str(exc)[:100])
+            return out
+    missing = [str(i) for i, text in enumerate(pages, 1) if not text.strip()]
+    out.update(page_texts=pages, text='\n'.join(f'P{i} {t}' for i, t in enumerate(pages, 1)),
+               incomplete=bool(missing), ok=not missing)
+    if missing:
+        out['error'] = '图文第 ' + '、'.join(missing) + ' 页未读到文字，请核实空白页或补正文。'
+    return out
+
+
 def _read_douyin(
     url: str,
     want_asr: bool,
     model: str,
     comments_limit: int = 0,
     with_stats: bool = True,
-    prefer_cli: bool = True,
+    prefer_cli: bool = False,
     save_video_to: str = "",
     cached_transcript: str = "",
     cached_source: str = "",
@@ -463,14 +497,10 @@ def _read_douyin(
             out["ok"] = True
         elif cli_auth_req:
             out["cli_auth_required"] = True
-            out["warnings"].append("抖音官方 CLI 未登录或授权已过期，建议先扫码登录（2 秒免费取简体口播）")
+            out["warnings"].append("抖音官方 CLI 未登录或授权已过期，已自动切本地语音转写")
         elif cli_err:
             out["warnings"].append(f"官方 CLI 未返回口播（{cli_err}）")
 
-    if out.get("cli_auth_required") and not with_stats and comments_limit <= 0 and not save_video_to:
-        out["ok"] = False
-        out["error"] = "抖音官方 CLI 未登录或授权已过期，请先扫码登录"
-        return out
     if want_asr and not out.get("transcript") and cached_transcript:
         out["transcript"] = cached_transcript
         out["transcript_source"] = cached_source or "cache"
@@ -538,6 +568,10 @@ def _read_douyin(
         except Exception as exc:  # noqa: BLE001
             out["warnings"].append(f"评论抓取失败：{_short(exc, 120)}")
             out["comments"] = []
+
+    images = detail.get('images') or (detail.get('image_post_info') or {}).get('images')
+    if images and want_asr and not save_video_to:
+        return _slide_text(images, out)
 
     need_download = bool(save_video_to) or (want_asr and not out.get("transcript"))
     if not need_download:
@@ -758,7 +792,7 @@ def read_link(
     refresh: bool = False,
     comments_limit: int = 0,
     with_stats: bool = True,
-    prefer_cli: bool = True,
+    prefer_cli: bool = False,
     save_video_to: str = "",
 ) -> dict:
     url = extract_url(url)
@@ -806,7 +840,8 @@ def read_link(
         result = _read_article(url)
 
     result["url"] = url
-    if isinstance(result.get("text"), str) and len(result["text"]) > MAX_TEXT_CHARS:
+    if (not result.get('page_texts') and not result.get('transcript')
+            and isinstance(result.get('text'), str) and len(result['text']) > MAX_TEXT_CHARS):
         result["text"] = result["text"][:MAX_TEXT_CHARS] + "…"
     result["chars"] = len(result.get("text") or "")
     _save_cache(url, result)
@@ -822,8 +857,9 @@ def main() -> int:
     p.add_argument("--no-asr", action="store_true", help="不转写口播（快，只取标题/简介/正文）")
     p.add_argument("--refresh", action="store_true", help="忽略缓存重新读")
     p.add_argument("--comments", type=int, default=0, help="顺带抓取高赞评论条数（抖音支持，最多 30）")
-    p.add_argument("--no-stats", action="store_true", help="不调 TikHub 拉赞评数据（仅官方 CLI 免费取口播时用）")
-    p.add_argument("--no-cli", action="store_true", help="跳过抖音官方 douyin-open-cli")
+    p.add_argument("--no-stats", action="store_true", help="跳过额外统计要求")
+    p.add_argument("--use-cli", action="store_true", help="优先尝试抖音官方 douyin-open-cli（仅自己作品有效）")
+    p.add_argument("--no-cli", action="store_true", help="跳过抖音官方 douyin-open-cli（默认已跳过）")
     p.add_argument("--save-video", default="", help="把下载的小体积原片另存到指定路径")
     p.add_argument("--model", default=os.environ.get("EASEL_LINK_ASR_MODEL", "small"),
                    help="转写模型：tiny/base/small/medium/large-v3（默认 small）")
@@ -836,7 +872,7 @@ def main() -> int:
         refresh=args.refresh,
         comments_limit=max(0, args.comments),
         with_stats=not args.no_stats,
-        prefer_cli=not args.no_cli,
+        prefer_cli=bool(args.use_cli and not args.no_cli),
         save_video_to=args.save_video,
     )
     if args.json:

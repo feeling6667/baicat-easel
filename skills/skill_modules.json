@@ -527,7 +527,8 @@
         "skill-douyin-data",
         "skill-event-calendar",
         "skill-news-intelligence",
-        "skill-overseas-intel",
+        "skill-douyin-style-distill",
+        "skill-monid-social",
         "skill-rss-aggregator",
         "skill-trending-topics",
         "skill-ugc-discovery"

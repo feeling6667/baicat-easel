@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect, useCallback } from 'react';
+import { useState, useRef, useEffect } from 'react';
 import MessageBubble from './MessageBubble';
 import QuestionCards from './QuestionCards';
 import BrushEntry from './BrushEntry';
@@ -9,21 +9,15 @@ import {
   uploadFiles,
   adoptOversize,
   readLink,
-  fetchDouyinCliStatus,
-  beginDouyinCliLogin,
-  completeDouyinCliLogin,
   createIdea,
 } from '../lib/api';
 import type {
   UploadedFile,
   ModelOption,
-  DouyinCliStatus,
-  DouyinCliLoginResp,
   LinkReadResult,
 } from '../lib/api';
 import {
   extractUrl,
-  isDouyinUrl,
   isVideoFile,
   deriveBreakdownTitle,
   buildBreakdownAgentPrompt,
@@ -114,14 +108,11 @@ type ChatComposerProps = Pick<
 // Keep draft updates local so typing never re-renders the message history.
 function ChatComposer({
   apiDirect, persona, sessionId, hero, isStreaming, attachments, uploading, dragOver, notice, maxMb,
-  onNotice, onSend, onStop, onWarm, model, onModelChange, breakdownMode = false, onBreakdownModeChange,
+  onSend, onStop, onWarm, model, onModelChange, breakdownMode = false, onBreakdownModeChange,
   onUpload, onRemoveAttachment, onClearAttachments,
 }: ChatComposerProps) {
   const [input, setInput] = useState('');
   const [currentModel, setCurrentModel] = useState<ModelOption | null>(null);
-  const [cliStatus, setCliStatus] = useState<DouyinCliStatus | null>(null);
-  const [cliBusy, setCliBusy] = useState(false);
-  const [qrInfo, setQrInfo] = useState<DouyinCliLoginResp | null>(null);
   const [withStats, setWithStats] = useState(true);
   const [watchVideo, setWatchVideo] = useState(false);
   const [preparing, setPreparing] = useState(false);
@@ -133,26 +124,9 @@ function ChatComposer({
   const isComposingRef = useRef(false);
   const firstInputWarmRef = useRef(false);
 
-  const refreshCliStatus = useCallback(async () => {
-    try {
-      const st = await fetchDouyinCliStatus();
-      setCliStatus(st);
-      if (st.logged_in) setQrInfo(null);
-      return st;
-    } catch {
-      return null;
-    }
-  }, []);
-
   useEffect(() => {
-    if (breakdownMode) {
-      setPrepWarn('');
-      void refreshCliStatus();
-    } else {
-      setQrInfo(null);
-      setPrepWarn('');
-    }
-  }, [breakdownMode, refreshCliStatus]);
+    setPrepWarn('');
+  }, [breakdownMode]);
 
   const hasLocalVideo = attachments.some((a) => isVideoFile(a.name));
   const wantsVideo = (breakdownMode && watchVideo) || hasLocalVideo;
@@ -169,46 +143,6 @@ function ChatComposer({
       el.style.height = Math.min(el.scrollHeight, 180) + 'px';
     }
   }, [input, hero]);
-
-  const handleStartQrLogin = async () => {
-    setCliBusy(true);
-    setPrepWarn('');
-    try {
-      const res = await beginDouyinCliLogin();
-      if (res.logged_in || res.status === 'success') {
-        await refreshCliStatus();
-        setQrInfo(null);
-        onNotice('抖音官方 CLI 已登录');
-      } else if (res.ok && (res.has_qr || res.verification_url)) {
-        setQrInfo(res);
-      } else {
-        setPrepWarn(res.error || '发起抖音官方 CLI 登录失败');
-      }
-    } catch (e) {
-      setPrepWarn(e instanceof Error ? e.message : '发起扫码登录失败');
-    } finally {
-      setCliBusy(false);
-    }
-  };
-
-  const handleCompleteQrLogin = async () => {
-    setCliBusy(true);
-    setPrepWarn('');
-    try {
-      const res = await completeDouyinCliLogin();
-      if (res.logged_in) {
-        await refreshCliStatus();
-        setQrInfo(null);
-        onNotice('抖音官方 CLI 扫码登录成功，现在可 2 秒免费提取口播');
-      } else {
-        setPrepWarn(res.error || '还未检测到扫码确认，请用抖音扫一扫后点「我已扫码确认」');
-      }
-    } catch (e) {
-      setPrepWarn(e instanceof Error ? e.message : '确认登录状态失败');
-    } finally {
-      setCliBusy(false);
-    }
-  };
 
   const handleSend = async () => {
     const trimmed = input.trim();
@@ -240,15 +174,15 @@ function ChatComposer({
       setPreparing(true);
       setPrepStatus(
         watchVideo
-          ? '正在取口播、补数据热评并保存小体积原片给当前模型…'
+          ? '正在提取口播、赞评热评并留存小体积原片给当前模型…'
           : withStats
-            ? '正在取口播并补赞评热评（优先官方 CLI，受限时自动切本地转写）…'
-            : '正在读取口播（优先抖音官方 CLI，受限时自动切本地语音转写）…',
+            ? '正在抓视频数据、热评并本地免费转写口播…'
+            : '正在本地免费转写视频口播…',
       );
       try {
         linkData = await readLink(url, {
           asr: true,
-          preferCli: true,
+          preferCli: false,
           withStats,
           comments: withStats ? 20 : 0,
           keepVideo: watchVideo,
@@ -265,17 +199,6 @@ function ChatComposer({
         setPrepStatus('');
       }
 
-      if (linkData.cli_auth_required) {
-        void refreshCliStatus();
-      }
-      // 第一步：抖音官方 CLI 未登录且未拿到口播时，直接提示官方登录并停在输入框，不浪费轮次
-      if (isDouyinUrl(url) && linkData.cli_auth_required && !linkData.transcript) {
-        setPrepWarn('抖音官方 CLI 未登录或授权已过期，请先点上方「扫码登录」；若要跳过登录直接走本地转写，请勾选「补赞评与热评」。');
-        return;
-      }
-      if (linkData.cli_auth_required && linkData.transcript) {
-        onNotice('官方 CLI 未登录，本次已走本地转录兜底；建议扫码登录提速到 2 秒');
-      }
       if (!linkData.ok && !hasLocalVideo && !extraText) {
         setPrepWarn(linkData.error || '未能从链接读取到视频信息，请检查链接或直接粘贴文案');
         return;
@@ -324,21 +247,7 @@ function ChatComposer({
         <div className="breakdown-bar">
           <div className="breakdown-bar-row">
             <span className="breakdown-bar-title"><IconFire size={13} /> 爆款拆解模式</span>
-            {cliStatus?.installed ? (
-              cliStatus.logged_in ? (
-                <span className="breakdown-cli-badge is-ok">官方 CLI 已登录（优先直出，受限时自动本地转写）</span>
-              ) : (
-                <>
-                  <span className="breakdown-cli-badge is-warn">官方 CLI 未登录</span>
-                  <button type="button" className="btn btn-sm" disabled={cliBusy || preparing}
-                    onClick={() => void handleStartQrLogin()}>
-                    {cliBusy ? '获取中…' : '扫码登录'}
-                  </button>
-                </>
-              )
-            ) : (
-              <span className="breakdown-cli-badge">官方 CLI 未检测（走本地转录）</span>
-            )}
+            <span className="breakdown-cli-badge is-ok">本地免费转写 · 拆完直接续聊</span>
             <button type="button" className="breakdown-close" title="退出拆解模式"
               onClick={() => onBreakdownModeChange?.(false)}>×</button>
           </div>
@@ -347,7 +256,7 @@ function ChatComposer({
             <label className="breakdown-opt">
               <input type="checkbox" checked={withStats} disabled={preparing}
                 onChange={(e) => setWithStats(e.target.checked)} />
-              <span>补赞评与热评（TikHub）</span>
+              <span>附带高赞热评（TikHub）</span>
             </label>
             <label className="breakdown-opt">
               <input type="checkbox" checked={watchVideo} disabled={preparing}
@@ -355,25 +264,6 @@ function ChatComposer({
               <span>直接看原片画面</span>
             </label>
           </div>
-
-          {qrInfo && (
-            <div className="breakdown-qr-card">
-              {qrInfo.qr_url && <img src={qrInfo.qr_url} alt="抖音官方 CLI 登录二维码" className="breakdown-qr-img" />}
-              <div className="breakdown-qr-info">
-                <div className="breakdown-qr-tip">请用手机抖音「扫一扫」扫码授权，扫完后点确认：</div>
-                {!qrInfo.qr_url && qrInfo.verification_url && (
-                  <a href={qrInfo.verification_url} target="_blank" rel="noreferrer">打开授权页</a>
-                )}
-                <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>
-                  <button type="button" className="btn btn-primary btn-sm" disabled={cliBusy}
-                    onClick={() => void handleCompleteQrLogin()}>
-                    {cliBusy ? '核对中…' : '我已扫码确认'}
-                  </button>
-                  <button type="button" className="btn btn-ghost btn-sm" onClick={() => setQrInfo(null)}>取消</button>
-                </div>
-              </div>
-            </div>
-          )}
 
           {unsupportedVideo && currentModel && (
             <div className="breakdown-warn">

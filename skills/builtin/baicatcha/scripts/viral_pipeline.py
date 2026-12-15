@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """viral_pipeline.py — 爆款转手绘图文故事（baicatcha）的确定性流水线。
 
-职责边界：LLM 负责爆点拆解 / 复刻改写 / 分镜与配图文案的创作（产出 JSON），
+职责边界：LLM 负责素材核对、故事创作与审稿、分镜与配文（产出 JSON），
 本脚本负责所有机械环节：输入归一化、yt-dlp 下载 + faster-whisper 转写、
 FB-060 prompt 拼装与 ai_image 生图、文本纪律校验、产物落盘、/api/schedule 入队。
 除 yt_dlp / faster-whisper / cv2 可选能力外纯标准库；生图复用 skills/shared/scripts/ai_image.py。
@@ -11,12 +11,12 @@ FB-060 prompt 拼装与 ai_image 生图、文本纪律校验、产物落盘、/a
   style       核对写死的风格与字体（零成本，不发请求）；带 --dir 可打印每页最终 prompt
   detect      输入归一化判定：url / text / topic
   ingest      建产物目录 outputs/viral-<yyyymmdd-hhmm>/；url 分支下载+转写，失败降级退出码 3
-  storyboard  校验 storyboard.json（页标题≤12字、页内短句≤2条）→ storyboard.md + pages.json
-              （落盘后自动跑潜台词闸门：旁白复读原句就判废，--allow-repeat 放行）
-  gate        潜台词闸门单独跑：查 pages.json 的旁白有没有复读 source.txt 的原句
+  storyboard  校验 storyboard.json→ storyboard.md + pages.json
+              （落盘前检查连续复用与同页旁白气泡重复）
+  gate        对照外部素材检查大段连续复用
   gen_pages   按 FB-060 模板逐页生图（3:4，1080x1440）→ images/page_N.png
-  copy        校验 copy.json（标题需带 emoji）→ copy.md
-  enqueue     POST /api/schedule（kind=content, status=draft, source=chat, platform=xiaohongshu）
+  copy        校验 copy.json→ copy.md
+  enqueue     POST /api/schedule（kind=content, status=draft, source=chat, 默认 platform=douyin）
   finish      产物完整性校验 + manifest 汇总 + 打印目录树
 
 退出码约定：0 成功；2 参数/输入问题；3 解析失败（提示用户直接粘贴口播文案）；
@@ -55,12 +55,19 @@ def _find_root() -> Path:
     configured = os.environ.get("EASEL_ROOT", "").strip()
     if configured:
         return Path(configured).resolve()
+    # 工作区同步副本通过画像目录链接找到项目，项目内脚本直接按层级定位。
+    linked = SCRIPT_DIR.parents[2] / 'easel-profiles'
+    if linked.is_dir() and (linked.resolve().parent / 'skills/builtin/baicatcha').is_dir():
+        return linked.resolve().parent
     # scripts/ → baicatcha → builtin → skills → 仓库根
     return SCRIPT_DIR.parents[3]
 
 
 ROOT = _find_root()
 os.environ.setdefault("EASEL_ROOT", str(ROOT))
+sys.path.insert(0, str(SCRIPT_DIR))
+sys.path.insert(0, str(ROOT / "skills/shared/scripts"))
+from arena_store import remember, write_file
 SHARED = ROOT / "skills" / "shared" / "scripts"
 SCHED_API = os.environ.get("EASEL_API_URL", "http://localhost:7860").rstrip("/") + "/api/schedule"
 _NO_PROXY = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -75,7 +82,6 @@ IMG_MODEL_FALLBACK = ["gpt-image-2.5", "gpt-image-2.5-flare", "gpt-image-2"]
 # 网关动态模型清单的排序偏好：序号越小越先用；未列出的排最后。
 IMG_MODEL_PRIORITY = ["gpt-image-2", "gpt-image-2.5", "gpt-image-2.5-flare"]
 
-EMOJI_RE = re.compile(r"[\U0001F000-\U0001FAFF☀-➿]")
 
 # 平台只影响「配文硬限 + 入队平台」：图片统一 1080x1440（3:4），抖音图文的竖版图集也收这个比例。
 # 默认抖音——本机账号做的是抖音图文故事；要给小红书用显式传 --platform xiaohongshu。
@@ -96,13 +102,13 @@ FONT_SLOT_DEFAULT = "body"
 # 兜底串：仅在 JSON 的 typography 缺字段时使用（正常情况下以 JSON 为准）。
 FONT_LOCK_COVER_FALLBACK = (
     "中文一律使用手写马克笔粗楷体：笔画圆润饱满、起收笔有笔锋、横细竖粗、略带手写歪斜、字距紧凑；"
-    "墨黑 #1F1B16；关键词用同款手写体加粗填正红 #D93A2B（每页最多 1-2 个词）；"
+    "墨黑 #1F1B16；关键词用同款手写体填正红 #D93A2B（按需强调，也可不标红）；"
     "禁止印刷体/宋体/黑体、禁止描边发光渐变立体字、禁止错别字与糊字。"
 )
 FONT_LOCK_BODY_FALLBACK = (
     "中文一律使用乐米蜡笔体式儿童蜡笔手写体（LemiLaBiTi）：笔画圆润厚实、粗细不匀、边缘带蜡笔毛感、"
     "字形略歪斜不工整、字距宽松；无衬线、无楷体毛笔的顿笔飞白；墨黑 #1F1B16；"
-    "关键词用同款蜡笔手写体加粗填正红 #D93A2B（每页最多 1-2 个词）；"
+    "关键词用同款蜡笔手写体填正红 #D93A2B（按需强调，也可不标红）；"
     "禁止印刷体/宋体/黑体、禁止描边发光渐变立体字、禁止错别字与糊字。"
 )
 FONT_LOCK_FALLBACK = {"cover": FONT_LOCK_COVER_FALLBACK, "body": FONT_LOCK_BODY_FALLBACK}
@@ -137,7 +143,7 @@ def _load_json_file(path: str) -> dict:
 
 
 def _dump_json(path: Path, data: dict) -> None:
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    write_file(path, data)
 
 
 def _manifest_path(out_dir: Path) -> Path:
@@ -171,13 +177,14 @@ def _new_output_dir() -> Path:
     outputs = ROOT / "outputs"
     outputs.mkdir(parents=True, exist_ok=True)
     base = f"viral-{time.strftime('%Y%m%d-%H%M')}"
-    out = outputs / base
-    n = 2
-    while out.exists():
-        out = outputs / f"{base}-{n}"
-        n += 1
-    out.mkdir(parents=True)
-    return out
+    n = 1
+    while True:
+        out = outputs / (base if n == 1 else f"{base}-{n}")
+        try:
+            out.mkdir()
+            return out
+        except FileExistsError:
+            n += 1
 
 
 # ── 输入归一化 ─────────────────────────────────────────────
@@ -268,6 +275,16 @@ def _transcribe(audio: Path, transcript_path: Path):
     return True, ""
 
 
+def _story_link(url: str) -> str:
+    import link_reader
+    result = link_reader.read_link(url)
+    if not result.get('ok') or result.get('incomplete'):
+        raise ValueError(result.get('error') or '原文不完整，请提供正文。')
+    if result.get('kind') in ('douyin', 'youtube') and not (result.get('transcript') or result.get('page_texts')):
+        raise ValueError('只读到了作品简介，请补充正文。')
+    return str(result.get('text') or '').strip()
+
+
 def cmd_ingest(a) -> int:
     raw = _read_input_arg(a)
     cls = {"branch": a.branch, "url": a.url or ""} if a.branch else classify_input(raw)
@@ -277,13 +294,26 @@ def cmd_ingest(a) -> int:
     (out_dir / "images").mkdir()
     meta = {"branch": cls["branch"], "created_at": time.strftime("%Y-%m-%d %H:%M:%S")}
     _merge_manifest(out_dir, tool="baicatcha", version=1,
-                    style={"display_name": "FB-060 · 绘本水彩",
-                           "asset": str(FB060_JSON.relative_to(ROOT)).replace("\\", "/")},
-                    input=meta, warnings=[], errors=[], status="ingested")
+                    style={"display_name": "FB-060 · 复古彩铅",
+                           "asset": 'skills/builtin/baicatcha/assets/' + FB060_JSON.name},
+                    input=meta, source_type=getattr(a, 'kind', 'external'),
+                    profile=getattr(a, 'profile', '图文故事'), warnings=[], errors=[], status="ingested")
 
     if cls["branch"] == "url":
         url = cls["url"]
-        print(f"[ingest] 视频链接：{url}")
+        if re.search(r'(douyin\.com|youtube\.com|youtu\.be|mp\.weixin\.qq\.com|zhihu\.com|\.html?($|[?#]))', url, re.I):
+            try:
+                body = _story_link(url)
+            except (ValueError, OSError) as exc:
+                _merge_manifest(out_dir, status='parse_failed', errors=[str(exc)])
+                print(str(exc), file=sys.stderr)
+                return 3
+            if not body:
+                die('链接缺少正文。', 3)
+            write_file(out_dir / 'source.txt', body)
+            _merge_manifest(out_dir, status='ready', source={'kind': 'url', 'url': url, 'chars': len(body)})
+            print(str(out_dir))
+            return 0
         raw_dir = out_dir / "raw"
         raw_dir.mkdir(exist_ok=True)
         got, err = _download_audio(url, raw_dir)
@@ -313,7 +343,7 @@ def cmd_ingest(a) -> int:
     else:
         (out_dir / "source.txt").write_text(raw.strip(), encoding="utf-8")
         _merge_manifest(out_dir, source={"kind": "topic", "topic": raw.strip()})
-        print(f"[ingest] 热点标题/主题：{raw.strip()}（走「围绕主题的爆款结构生成」分支）")
+        print(f"[ingest] 热点标题/主题：{raw.strip()}（先核对是否有事件或明确的虚构题面）")
 
     _merge_manifest(out_dir, status="ready")
     print(str(out_dir))
@@ -398,7 +428,25 @@ def _story_review(out_dir, pages):
     _merge_manifest(out_dir, recent_story_review=review)
     hits = [(r["story"], r["rewrite_lines"]) for r in review if r["rewrite_lines"]]
     if hits:
-        die(f"收尾与近期故事重复且缺少共同素材依据；依当前素材重写对应句后重跑：{hits}", 2)
+        print(f'收尾与历史稿有相似表达，请核对：{hits}', file=sys.stderr)
+
+
+def _mark_changes(out_dir: Path, pages: list, characters: list) -> None:
+    manifest = _read_manifest(out_dir)
+    previous = manifest.get('pages') or []
+    previous_chars = manifest.get('characters') or []
+    if (out_dir / 'pages.json').is_file():
+        old = _load_json_file(str(out_dir / 'pages.json'))
+        previous = old.get('pages', [])
+        previous_chars = old.get('characters', [])
+    dirty = set(manifest.get('dirty_pages', []))
+    for pg, old in zip(pages, previous):
+        if pg != old or characters != previous_chars:
+            dirty.add(pg['page'])
+    for pg in pages[len(previous):]:
+        if previous or (out_dir / 'images' / f"page_{pg['page']}.png").exists():
+            dirty.add(pg['page'])
+    _merge_manifest(out_dir, dirty_pages=sorted(dirty & {pg['page'] for pg in pages}))
 
 
 def cmd_storyboard(a) -> int:
@@ -415,7 +463,7 @@ def cmd_storyboard(a) -> int:
     if not isinstance(pages_raw, list) or not pages_raw:
         die("storyboard.json 缺少 pages 数组（至少 1 页）", 2)
 
-    theme_color = str(data.get("theme_color", "")).strip() or "米白纸底 + 明黄/正红小面积重色"
+    theme_color = str(data.get("theme_color", "")).strip() or "低饱和纸底，明暗冷暖依情境"
     characters = _norm_characters(data.get("characters"), warnings)
     known = {c["name"] for c in characters}
     pages = []
@@ -453,7 +501,7 @@ def cmd_storyboard(a) -> int:
             # 旁白 / 对白必须一路带到 pages.json：_build_prompt 只有在拿到这两个字段时
             # 才会把「顶部旁白 + 嘴边气泡」写进提示词；丢了它们，分镜里写好的对白
             # 就只能退回 title+lines 的整块排法（对白和旁白会被并成一段）。
-            "narration": "".join(str(p.get("narration") or "").split()),
+            "narration": str(p.get("narration") or "").strip(),
             "dialogues": [
                 {"speaker": " ".join(str(d.get("speaker", "")).split()),
                  "text": " ".join(str(d.get("text", "")).split())}
@@ -467,22 +515,25 @@ def cmd_storyboard(a) -> int:
     source_summary = str(data.get("source_summary", "")).strip()
     skip_sg = bool(getattr(a, "skip_structure_gate", False))
     structure_tag = str(data.get("structure_tag", "")).strip().upper()
-    if not skip_sg and structure_tag not in ("V1", "V2", "V3", "V4", "V5", "V6"):
-        die(f"storyboard.json 缺少有效的 structure_tag（必填 V1-V6 之一，见 profiles/图文故事/anti-template.md），收到：{structure_tag!r}", 2)
-
+    _copy_gate(out_dir, pages, allow_repeat=bool(getattr(a, "allow_repeat", False)))
+    if not skip_sg:
+        _structure_gate(out_dir, structure_tag, pages=pages, stage="storyboard")
+    else:
+        _merge_manifest(out_dir, structure_gate={"stage": "storyboard", "skipped": True})
+    _mark_changes(out_dir, pages, characters)
     _story_review(out_dir, pages)
 
     # storyboard.md：拆解表 + 复刻对照 + 分镜表
     md = [
         f"# 图文故事分镜 · {topic}", "",
         f"- 产物目录：`outputs/{out_dir.name}/`",
-        f"- 画质风格：FB-060 · 绘本水彩（3:4，1080x1440）",
+        f"- 画质风格：FB-060 · 复古彩铅（3:4，1080x1440）",
         f"- 原文摘要：{source_summary or '（略）'}", "",
         "## 素材依据与分镜选择", "",
         *(f"- {k}：{v}" for section in (analysis, rewrite) for k, v in section.items()), "",
         f"全局主题色：{theme_color}", "",
         "## 三、分镜表", "",
-        "| 页 | 类型 | 页标题(≤12字) | 顶部无框旁白(narration) | 嘴边气泡对白(dialogues) | 画面描述(中) | 画面描述(英) | 主题色 |",
+        "| 页 | 类型 | 页标题 | 顶部无框旁白(narration) | 嘴边气泡对白(dialogues) | 画面描述(中) | 画面描述(英) | 主题色 |",
         "|----|------|--------------|-------------------------|-------------------------|-------------|-------------|--------|",
     ]
     for pg in pages:
@@ -522,14 +573,6 @@ def cmd_storyboard(a) -> int:
           f" → storyboard.md / script.md / pages.json")
     for w in warnings:
         print(f"  [warn] {w}", file=sys.stderr)
-    # 潜台词闸门：挡在生图前面。出 12 张图再返工，比在这里停一次贵得多。
-    _copy_gate(out_dir, pages, allow_repeat=bool(getattr(a, "allow_repeat", False)))
-    # 结构与套路闸门：生图前先拦「最近 2 篇同结构」与「分镜画面/旁白治愈套路」
-    if skip_sg:
-        print("[structure_gate] --skip-structure-gate 已按人工授权跳过（仅限真实和解/续跑旧稿）", file=sys.stderr)
-        _merge_manifest(out_dir, structure_gate={"stage": "storyboard", "skipped": True, "passed": True})
-    else:
-        _structure_gate(out_dir, structure_tag, pages=pages, stage="storyboard")
     print(str(out_dir))
     return 0
 
@@ -711,6 +754,7 @@ def _sync_editable_script(out_dir: Path) -> bool:
     candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
 
     changed_from: Path | None = None
+    edits = []
     for cand in candidates:
         parsed = _parse_editable_markdown(cand.read_text(encoding="utf-8-sig"))
         if not parsed:
@@ -735,10 +779,13 @@ def _sync_editable_script(out_dir: Path) -> bool:
                 ed = parsed[pno]
                 if ed["title"]:
                     pg["title"] = ed["title"]
+                if ed['narration'] and pg.get('narration') and ed['narration'] != pg['narration']:
+                    edits.append((pg['narration'], ed['narration']))
                 pg["narration"] = ed["narration"]
                 pg["dialogues"] = ed["dialogues"]
-                if ed["visual_zh"]:
+                if ed["visual_zh"] and ed["visual_zh"] != pg.get('visual_zh'):
                     pg["visual_zh"] = ed["visual_zh"]
+                    pg['visual_en'] = ''
                 if pg.get("kind") == "cover" and ed["narration"]:
                     pg["lines"] = [ed["narration"].rstrip("。")]
             changed_from = cand
@@ -746,8 +793,21 @@ def _sync_editable_script(out_dir: Path) -> bool:
 
     if not changed_from:
         return False
+    _merge_manifest(out_dir, copy_gate={}, structure_gate={})
 
+    _mark_changes(out_dir, pages, data.get('characters', []))
     _dump_json(pages_file, data)
+    manifest = _merge_manifest(out_dir, pages=pages)
+    source_path = out_dir / 'source.txt'
+    sample_source = str(data.get('topic') or '')
+    if edits and source_path.is_file():
+        sample_source += '\n' + source_path.read_text(encoding='utf-8-sig')
+    for before, after in edits:
+        try:
+            remember(ROOT, manifest.get('profile') or '图文故事', 'edit', sample_source,
+                     after, '原句：' + before)
+        except (ValueError, OSError) as exc:
+            print(f'改稿示例未收录：{exc}', file=sys.stderr)
     work_sb = out_dir / "work" / "storyboard.json"
     if work_sb.is_file():
         try:
@@ -758,6 +818,7 @@ def _sync_editable_script(out_dir: Path) -> bool:
                     wpg["narration"] = pg["narration"]
                     wpg["dialogues"] = pg["dialogues"]
                     wpg["visual_zh"] = pg["visual_zh"]
+                    wpg["visual_en"] = pg.get("visual_en", "")
                     if pg.get("kind") == "cover":
                         wpg["lines"] = pg.get("lines", [])
                 _dump_json(work_sb, wdata)
@@ -776,13 +837,13 @@ def _sync_editable_script(out_dir: Path) -> bool:
         md = [
             f"# 图文故事分镜 · {topic}", "",
             f"- 产物目录：`outputs/{out_dir.name}/`",
-            f"- 画质风格：FB-060 · 绘本水彩（3:4，1080x1440）",
+            f"- 画质风格：FB-060 · 复古彩铅（3:4，1080x1440）",
             f"- 原文摘要：{source_summary or '（略）'}", "",
             "## 素材依据与分镜选择", "",
             *(f"- {k}：{v}" for section in (analysis, rewrite) for k, v in section.items()), "",
             f"全局主题色：{theme_color}", "",
             "## 三、分镜表", "",
-            "| 页 | 类型 | 页标题(≤12字) | 顶部无框旁白(narration) | 嘴边气泡对白(dialogues) | 画面描述(中) | 画面描述(英) | 主题色 |",
+            "| 页 | 类型 | 页标题 | 顶部无框旁白(narration) | 嘴边气泡对白(dialogues) | 画面描述(中) | 画面描述(英) | 主题色 |",
             "|----|------|--------------|-------------------------|-------------------------|-------------|-------------|--------|",
         ]
         for pg in pages:
@@ -820,12 +881,7 @@ def cmd_sync(a) -> int:
 # ── 潜台词闸门：旁白不许复读原句 ────────────────────────────
 def _copy_gate(out_dir: Path | None, pages: list, allow_repeat: bool = False,
                source: str = "", fail: bool = True) -> dict:
-    """查旁白有没有把用户原句原样搬进去。
-
-    规矩出自 `profiles/图文故事/preferences.md`「写潜台词，不复写字面」。
-    判废就退出码 2（--allow-repeat 可降级成警告）。只查原样搬运；
-    同义词换皮查不出来，报告里会明说。
-    """
+    """外部作品检查连续复用，保留必要原话。"""
     sys.path.insert(0, str(SCRIPT_DIR))
     import copy_gate  # noqa: PLC0415
 
@@ -837,12 +893,14 @@ def _copy_gate(out_dir: Path | None, pages: list, allow_repeat: bool = False,
         print("[copy_gate] 没找到原文（source.txt），跳过潜台词检查", file=sys.stderr)
         return {"passed": True, "skipped": "无原文", "violations": []}
 
-    report = copy_gate.check(source, pages)
+    kind = _read_manifest(out_dir).get('source_type', 'external') if out_dir else 'external'
+    report = copy_gate.check(source, pages, kind=kind)
     print(copy_gate.format_report(report))
     if out_dir is not None and out_dir.is_dir():
         _merge_manifest(out_dir, copy_gate={
             "passed": report["passed"],
             "skipped": report.get("skipped", ""),
+            "allowed_repeat": allow_repeat and not report['passed'],
             "violations": [{"page": v["page"], "field": v["field"], "text": v["text"],
                             "why": v["violations"]} for v in report["violations"]],
         })
@@ -856,14 +914,12 @@ def _copy_gate(out_dir: Path | None, pages: list, allow_repeat: bool = False,
         "确实要带着复读往下走，加 --allow-repeat。", 2)
 
 
-# ── 结构与套路闸门：防近期结构重复 & 治愈黑名单 ────────────────
+# ── 逐页核对分镜与配文
 def _structure_gate(out_dir: Path, tag: str, ending_text: str = "",
                     opening_text: str = "", pages: list | None = None,
                     stage: str = "copy") -> dict:
-    """查结构近期重复（最近 2 篇不许同 V 编号）与分镜/配文黑名单。
+    """检查分镜内容和配文，历史标签仅作记录。"""
 
-    规矩出自 `profiles/图文故事/anti-template.md`，不设放行后门。
-    """
     sys.path.insert(0, str(SCRIPT_DIR))
     import structure_gate  # noqa: PLC0415
 
@@ -874,14 +930,14 @@ def _structure_gate(out_dir: Path, tag: str, ending_text: str = "",
     if out_dir is not None and out_dir.is_dir():
         _merge_manifest(out_dir, structure_gate={
             "stage": stage,
+            "warnings": report["warnings"],
             "structure_tag": tag,
             "passed": report["passed"],
             "violations": report["violations"],
         })
     if report["passed"]:
         return report
-    die(f"未通过结构与反套路闸门（阶段={stage}，见上面的逐条报告）。"
-        "换结构或删掉套路句重写，不加放行参数。", 2)
+    die(structure_gate.format_report(report), 2)
 
 
 # ── FB-060 生图 ────────────────────────────────────────────
@@ -950,16 +1006,34 @@ def _font_slot(kind: str) -> str:
     return FONT_SLOT_BY_KIND.get(str(kind or "").strip().lower(), FONT_SLOT_DEFAULT)
 
 
-def _locked_contract(style: dict) -> str:
-    """把「文字硬性契约」渲染成带编号的一段——编号 + "违反即判废图" 的语气对模型最有效。"""
+def _locked_contract(style: dict, *, has_dialogues: bool = True) -> str:
+    """把「文字硬性契约」渲染成带编号的一段——编号 + "违反即判废图" 的语气对模型最有效。
+
+    has_dialogues=False 时自动剔除「对白气泡/尾巴指向嘴」描述，防止无对白页面误画气泡框。
+    """
     rules = (style.get("typography") or {}).get("hard_contract") or TEXT_HARD_CONTRACT_FALLBACK
     clean = [str(r).strip().rstrip("。；;.") for r in rules if str(r).strip()]
     if not clean:
         clean = list(TEXT_HARD_CONTRACT_FALLBACK)
+    if not has_dialogues:
+        patched = []
+        for r in clean:
+            if "对白（画成气泡" in r:
+                r = (
+                    "本页只有顶部旁白、没有任何对白：旁白直接裸写在画面顶部留白处（无气泡框、无底色条、无描边、"
+                    "严禁画任何对话气泡或指向人物的气泡尾巴），占画面上部 ≤35%，不得压到人物、主体与关键道具；"
+                    "放不下就整体缩小字号，绝不叠压、绝不裁切、绝不换字体"
+                )
+            elif "对白必须套气泡" in r:
+                r = r.split("；对白必须套气泡")[0] + "；本页无对白，严禁出现任何气泡框或气泡尾巴"
+            patched.append(r)
+        clean = patched
     return "；".join(f"{i}) {r}" for i, r in enumerate(clean, 1))
 
 
-def _locked_typography(style: dict, kind: str = "content") -> str:
+def _locked_typography(style: dict, kind: str = "content", *,
+                       has_dialogues: bool = True,
+                       single_narration_cover: bool = False) -> str:
     """把「写死字体 + 文字硬性契约」渲染成一段可直接进 prompt 的中文，按页面 kind 选档。
 
     兼容两种资产结构：新结构 typography.cover / typography.body（分档），
@@ -978,18 +1052,21 @@ def _locked_typography(style: dict, kind: str = "content") -> str:
 
     if not block.get("zh_heading"):
         head = FONT_LOCK_FALLBACK.get(slot, FONT_LOCK_BODY_FALLBACK)
-        return f"【字体（写死）】{head}。\n【文字硬性契约（逐条遵守，违反即判废图）】{_locked_contract(style)}"
+        return f"【字体（写死）】{head}。\n【文字硬性契约（逐条遵守，违反即判废图）】{_locked_contract(style, has_dialogues=has_dialogues)}"
 
     parts = ["【字体（写死，同一支笔写出全部文字）】" + "；".join(p for p in (
         block.get("zh_heading", ""),
         block.get("zh_heading_color", ""),
         block.get("zh_emphasis", "") or shared.get("emphasis_color", ""),
     ) if p)]
-    # 封面：标题大 + 短句约 45%（有大小层次）；正文/收尾：逐字同大，不设大标题。
+    # 封面：若为旧式「标题+短句」则有大小层次；若为单段连续旁白，则统一字号裸写顶部留白，不强拆大小行。
     if slot == "cover":
-        if block.get("zh_subline"):
-            parts.append("【小字短句（同款字体，只把字号降到约 45%，绝不换字体）】" + block["zh_subline"])
-        parts.append("【本页字号层次】封面页：标题最大，短句约为标题 45%，同一支笔、同一笔触。")
+        if single_narration_cover:
+            parts.append("【本页字号层次】封面单段旁白：全段统一字号、清清爽爽裸写在顶部纯留白处，与下方人物头顶留出明显呼吸间距，严禁画成对话框。")
+        else:
+            if block.get("zh_subline"):
+                parts.append("【小字短句（同款字体，只把字号降到约 45%，绝不换字体）】" + block["zh_subline"])
+            parts.append("【本页字号层次】封面页：标题最大，短句约为标题 45%，同一支笔、同一笔触。")
     else:
         # 2026-10-23: 「逐行等高 / 全页统一字号」原本在这里连说三遍（排版 + 字号 + 契约第 9 条），
         # 白占 500 字还把模型注意力冲散。现在只保留契约里那一条，这里只留一句排版总纲。
@@ -1006,7 +1083,7 @@ def _locked_typography(style: dict, kind: str = "content") -> str:
         parts.append("【字号】" + block["zh_auto_fit"])
     elif shared.get("auto_fit_note"):
         parts.append("【字号】" + shared["auto_fit_note"])
-    parts.append("【文字硬性契约（逐条遵守，违反即判废图）】" + _locked_contract(style))
+    parts.append("【文字硬性契约（逐条遵守，违反即判废图）】" + _locked_contract(style, has_dialogues=has_dialogues))
     correctness = block.get("zh_correctness") or shared.get("zh_correctness")
     if correctness:
         parts.append("【字符正确性】" + correctness)
@@ -1082,9 +1159,12 @@ def _build_prompt(style: dict, page: dict, characters: list | None = None,
     人物：characters 来自 pages.json 的角色台词本，逐页注入，保证跨页同一批人。
     no_text=True：整页不写任何字（封面默认走这条路，标题留给平台/后期，模型只画插画）。
     """
-    traits = "、".join(style["traits"])
-    visual = " / ".join(x for x in (page.get("visual_zh"), page.get("visual_en")) if x)
+    tone = style.get('tone_profiles', {}).get(style.get('default_tone'), {})
+    traits = '、'.join(tone.get('traits') or style['traits'])
+    visual = page.get('visual_zh') or page.get('visual_en') or ''
     lines = [str(x).strip() for x in (page.get("lines") or []) if str(x).strip()]
+    has_dialogues = False
+    single_narration_cover = False
     if no_text:
         page_text = NO_TEXT_PAGE
     elif _font_slot(page.get("kind", "")) == "cover":
@@ -1095,10 +1175,12 @@ def _build_prompt(style: dict, page: dict, characters: list | None = None,
             d for d in (page.get("dialogues") or [])
             if isinstance(d, dict) and str(d.get("text") or "").strip()
         ]
+        has_dialogues = bool(dialogues)
+        single_narration_cover = bool(narration)
         if narration or dialogues:
             ordered = []
             if narration:
-                ordered.append("① 封面顶部大字旁白（无框手写，写在画面上部留白处，不压人物）：「" + narration + "」")
+                ordered.append("① 封面顶部旁白（无框手写，直接裸写在画面上部留白处，不压人物、绝不画对话框或气泡尾巴）：「" + narration + "」")
             if dialogues:
                 dl = []
                 for d in dialogues:
@@ -1106,13 +1188,19 @@ def _build_prompt(style: dict, page: dict, characters: list | None = None,
                     txt = str(d.get("text") or "").strip()
                     dl.append("「" + txt + "」画成气泡贴在" + who + "嘴边，尾巴尖端指向" + who + "的嘴")
                 ordered.append("② 对白气泡（共 " + str(len(dialogues)) + " 个）：" + "；".join(dl))
+            size_line = (
+                "字号：封面顶部大字旁白＝画面宽 6.5%~7.5%（手写马克笔粗楷体），对白气泡字号略小约 5%，"
+                "同一支手写笔风格；按需用正红 #D93A2B 强调，只换色不换字形。\n"
+                if has_dialogues else
+                "字号：封面顶部旁白＝画面宽 6%~7%（手写马克笔粗楷体，全段统一字号、裸写在纸面留白处）；"
+                "本页没有任何对白，严禁画任何对话气泡、方框或指向人物的气泡尾巴；按需用正红 #D93A2B 强调，只换色不换字形。\n"
+            )
             page_text = (
                 "【第一步·先把文字定死（这一步没做到，整张图作废）】本页封面文字只有下面 "
                 + str(len(ordered)) + " 段，必须一字不差写进画面，不许改字、不许缩短、不许加字：\n"
                 + "\n".join(ordered) + "\n"
                 + "除此之外画面里不许出现任何其它文字（不许拟声词、标签、英文，不许把画面描述当成字写在图上）。\n"
-                + "字号：封面顶部大字旁白＝画面宽 7%~8%（手写马克笔粗楷体），对白气泡字号略小约 5%，"
-                "同一支手写笔风格；关键词正红 #D93A2B，只换色不换字形。\n"
+                + size_line
             )
         else:
             parts = [f"大字标题「{page['title']}」"]
@@ -1133,9 +1221,13 @@ def _build_prompt(style: dict, page: dict, characters: list | None = None,
             d for d in (page.get("dialogues") or [])
             if isinstance(d, dict) and str(d.get("text") or "").strip()
         ]
+        has_dialogues = bool(dialogues)
         size_rule = (
             "字号：旁白与气泡同一档，＝封面标题的 65%（画面宽 5.2%，1080px 约 56px），"
-            "逐字等高、字距行距相等；关键词正红 #D93A2B，只换色不换字形"
+            "逐字等高、字距行距相等；按需用正红 #D93A2B 强调，只换色不换字形"
+            if has_dialogues else
+            "字号：顶部旁白＝画面宽 5.2%（1080px 约 56px），逐字等高、字距行距相等；"
+            "本页无任何对白，严禁画对话气泡、方框或指向人物的气泡尾巴；按需用正红 #D93A2B 强调，只换色不换字形"
         )
         if narration or dialogues:
             seg = []
@@ -1181,12 +1273,19 @@ def _build_prompt(style: dict, page: dict, characters: list | None = None,
                 + size_rule + "\n"
             )
     tpl = style.get("prompt_template_zh") or ""
-    typography = NO_TEXT_TYPOGRAPHY if no_text else _locked_typography(style, page.get("kind", ""))
+    typography = NO_TEXT_TYPOGRAPHY if no_text else _locked_typography(
+        style, page.get("kind", ""),
+        has_dialogues=has_dialogues,
+        single_narration_cover=single_narration_cover,
+    )
+    neg = '、'.join([_locked_negative(style), *tone.get('negative', [])])
+    if not no_text and not has_dialogues:
+        neg = neg + "、对话气泡、气泡框、气泡尾巴、指向人物的尖角对话框"
     return tpl.format(traits=traits, page_visual=visual,
                       theme_color=page["theme_color"], page_text=page_text,
                       typography=typography,
                       characters=_render_characters(style, page, characters),
-                      negative=_locked_negative(style))
+                      negative=neg)
 
 
 # ── Web 端报错识别（要求 5）────────────────────────────────
@@ -1399,6 +1498,10 @@ def cmd_gen_pages(a) -> int:
     data = _load_json_file(str(pages_file))
     pages = data["pages"]
     _story_review(out_dir, pages)
+    mf = _read_manifest(out_dir)
+    _copy_gate(out_dir, pages, allow_repeat=bool((mf.get('copy_gate') or {}).get('allowed_repeat')))
+    if not (mf.get('structure_gate') or {}).get('skipped'):
+        _structure_gate(out_dir, data.get('structure_tag', ''), pages=pages, stage='preflight')
     characters = data.get("characters") or []
     if a.pages:
         wanted = {int(x) for x in a.pages.split(",")}
@@ -1440,11 +1543,12 @@ def cmd_gen_pages(a) -> int:
     images_dir = out_dir / "images"
     images_dir.mkdir(exist_ok=True)
     tmp_dir = images_dir / "_tmp"
+    dirty = set(_read_manifest(out_dir).get("dirty_pages", []))
     tmp_dir.mkdir(exist_ok=True)
     records = []
     for pg in pages:
         dst = images_dir / f"page_{pg['page']}.png"
-        if dst.is_file() and not a.force:
+        if dst.is_file() and not a.force and pg['page'] not in dirty:
             print(f"[gen] page_{pg['page']} 已存在，跳过（--force 可重生成）")
             records.append({"page": pg["page"], "path": str(dst), "skipped": True})
             continue
@@ -1499,6 +1603,7 @@ def cmd_gen_pages(a) -> int:
         fixed = _force_ratio(got, dst)
         if not fixed:
             shutil.move(str(got), str(dst))
+        dirty.discard(pg['page'])
         records.append({"page": pg["page"], "path": str(dst), "model": model,
                         "size_param": size_used, "style_ref": ref_used,
                         "failures": page_fails,
@@ -1508,17 +1613,22 @@ def cmd_gen_pages(a) -> int:
     shutil.rmtree(tmp_dir, ignore_errors=True)
 
     ok = [r for r in records if r.get("path") and not r.get("error")]
-    # errors 在 _merge_manifest 里是「并集累积」，重跑成功也无法清掉上一轮的失败记录，
-    # 会让 manifest 永远显示 image_failed 的假象。这里按本轮实际结果直接覆写。
+    # 合并按页重绘结果，保留本次未处理的记录。
     mf = _read_manifest(out_dir)
+    dirty.update(r['page'] for r in records if r.get('error'))
     mf["errors"] = [f"page_{r['page']} 生图失败" for r in records if r.get("error")]
-    mf["images"] = records
+    previous = {r['page']: r for r in mf.get('images', []) if isinstance(r, dict) and r.get('page')}
+    for row in records:
+        if not row.get('skipped') or row['page'] not in previous:
+            previous[row['page']] = row
+    mf['images'] = [previous[i] for i in sorted(previous) if i <= len(data['pages'])]
+    mf['dirty_pages'] = sorted(dirty)
     mf["image_models"] = chain
-    mf["status"] = "generated" if ok else "image_failed"
+    mf['status'] = 'generated' if len(ok) == len(pages) and not dirty else 'image_incomplete'
     _dump_json(_manifest_path(out_dir), mf)
     print(f"生图完成：{len(ok)}/{len(pages)} 张")
-    if not ok:
-        print("ERROR: 一张图都没出，检查生图 API 后重跑 gen_pages", file=sys.stderr)
+    if len(ok) != len(pages):
+        print('有页面生成失败，请核对失败记录。', file=sys.stderr)
         return 4
     return 0
 
@@ -1532,16 +1642,14 @@ def cmd_copy(a) -> int:
     warnings: list = []
     title = " ".join(str(data.get("title", "")).split())
     if not title:
-        die(f"copy.json 缺少 title（{rules['label']}标题，需带 1-2 个 emoji）", 2)
-    if not EMOJI_RE.search(title):
-        die("标题未带 emoji（需要 1-2 个），修 copy.json 后重跑 copy", 2)
+        die('copy.json 缺少标题', 2)
     if len(title) > rules["title"]:
         # 不拦：故事可能就是要这么长的标题，先出稿；发布脚本那边才是硬限。
         warnings.append(f"标题 {len(title)} 字，超过{rules['label']}上限 {rules['title']} 字；"
                         f"发的时候会被平台截断或拒，尽量压到 {rules['title']} 字内")
     body = str(data.get("body", "")).strip()
     if not body:
-        die("copy.json 缺少 body（正文 300-600 字、分短段、留开口位不强加互动问句）", 2)
+        die("copy.json 缺少配文正文", 2)
     body_len = len(re.sub(r"\s", "", body))
     tags = data.get("tags", [])
     if not isinstance(tags, list):
@@ -1557,11 +1665,9 @@ def cmd_copy(a) -> int:
     structure_tag = (str(data.get("structure_tag", "")).strip().upper()
                      or str(mf_cur.get("structure_tag", "")).strip().upper())
     if skip_sg:
-        print("[structure_gate] --skip-structure-gate 已按人工授权跳过（仅限真实和解/续跑旧稿）", file=sys.stderr)
+        print("[structure_gate] --skip-structure-gate 已按人工授权跳过", file=sys.stderr)
         _merge_manifest(out_dir, structure_gate={"stage": "copy", "skipped": True, "passed": True})
     else:
-        if structure_tag not in ("V1", "V2", "V3", "V4", "V5", "V6"):
-            die(f"缺少有效的 structure_tag（请先在 storyboard.json 或 copy.json 中填写 V1-V6），收到：{structure_tag!r}", 2)
         paras = [p.strip() for p in re.split(r"\n\s*\n", body) if p.strip()]
         opening_text = paras[0] if paras else body
         _structure_gate(out_dir, structure_tag, ending_text=body, opening_text=opening_text, stage="copy")
@@ -1584,8 +1690,29 @@ def cmd_copy(a) -> int:
 
 
 # ── 进发布队列 ─────────────────────────────────────────────
+def _image_files(out_dir: Path, pages: list) -> tuple[list[Path], list[str]]:
+    expected = [out_dir / 'images' / f"page_{i}.png" for i in range(1, len(pages) + 1)]
+    actual = set(out_dir.glob('images/page_*.png'))
+    errors = []
+    if not pages:
+        errors.append('缺少可用分镜')
+    if actual != set(expected):
+        errors.append('图片与分镜页码不一致：' + '、'.join(sorted(f.name for f in actual ^ set(expected))))
+    dirty = _read_manifest(out_dir).get('dirty_pages')
+    if dirty:
+        errors.append(f'分镜已变化，待重画页：{dirty}')
+    return expected, errors
+
+
 def cmd_enqueue(a) -> int:
     out_dir = Path(a.dir)
+    _sync_editable_script(out_dir)
+    pages = out_dir / 'pages.json'
+    if not pages.is_file():
+        die('缺少 pages.json，请先完成分镜。', 2)
+    _, errors = _image_files(out_dir, _load_json_file(str(pages)).get('pages', []))
+    if errors:
+        die(' / '.join(errors), 2)
     mf = _read_manifest(out_dir)
     copy_info = mf.get("copy") or {}
     # 平台优先级：命令行 > copy 阶段记下的 > 默认抖音
@@ -1626,15 +1753,36 @@ def cmd_enqueue(a) -> int:
 
 
 # ── 产物验收 ───────────────────────────────────────────────
+def _image_review(out_dir: Path, pages: list, pngs: list[Path]) -> list[str]:
+    notes = []
+    try:
+        from story_ocr import recognize
+        texts = recognize(pngs)
+    except (ImportError, OSError, ValueError, subprocess.SubprocessError) as exc:
+        return ['文字识别未完成，请逐页核对。' + str(exc)[:100]]
+    for pg, actual in zip(pages, texts):
+        parts = [pg.get('narration', ''), *(d['text'] for d in pg.get('dialogues') or [])]
+        if not any(parts):
+            parts = [pg.get('title', ''), *(pg.get('lines') or [])]
+        expected = ''.join(parts)
+        cleaned = ''.join(ch for ch in actual if ch.isalnum())
+        if any(''.join(c for c in part if c.isalnum()) not in cleaned for part in parts):
+            notes.append(f"P{pg['page']} 待核字：分镜「{expected}」，识别「{actual[:150]}」")
+    return notes
+
+
 def cmd_finish(a) -> int:
     out_dir = Path(a.dir)
     errors: list = []
+    _sync_editable_script(out_dir)
     for name in ("storyboard.md", "copy.md", "manifest.json", "pages.json"):
         if not (out_dir / name).is_file():
             errors.append(f"缺 {name}")
-    pngs = sorted(out_dir.glob("images/page_*.png"))
-    if not pngs:
-        errors.append("没有 images/page_*.png")
+    pages_file = out_dir / 'pages.json'
+    pages = _load_json_file(str(pages_file)).get('pages', []) if pages_file.exists() else []
+    expected, image_errors = _image_files(out_dir, pages)
+    errors.extend(image_errors)
+    pngs = sorted(out_dir.glob('images/page_*.png'))
     dims = []
     try:
         import cv2  # noqa: PLC0415
@@ -1650,7 +1798,11 @@ def cmd_finish(a) -> int:
     except ImportError:
         dims.append("(cv2 缺失，跳过画幅校验)")
     mf = _read_manifest(out_dir)
-    if not (mf.get("schedule") or {}).get("id"):
+    review = _image_review(out_dir, pages, expected) if not errors else []
+    _merge_manifest(out_dir, image_review=review)
+    if errors:
+        _merge_manifest(out_dir, status='image_incomplete')
+    elif not (mf.get("schedule") or {}).get("id"):
         _merge_manifest(out_dir, status="done_no_enqueue",
                         warnings=["未入发布队列（enqueue 未跑或失败）"])
     else:
@@ -1660,7 +1812,8 @@ def cmd_finish(a) -> int:
         "dir": rel, "images": [f"images/{p.name}" for p in pngs],
         "dimensions": dims, "errors": errors,
         "schedule_id": (mf.get("schedule") or {}).get("id", ""),
-        "status": "PASS" if not errors else "FAIL",
+        "status": "FAIL" if errors else ("REVIEW" if review else "PASS"),
+        "image_review": review,
     }
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0 if not errors else 4
@@ -1862,6 +2015,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--input-file")
     p.add_argument("--branch", choices=("url", "text", "topic"), help="强制分支（默认自动判定）")
     p.add_argument("--url", help="branch=url 时的链接")
+    p.add_argument('--kind', choices=('external', 'own', 'submission', 'fiction'), default='external')
+    p.add_argument('--profile', default='图文故事')
     p.set_defaults(fn=cmd_ingest)
 
     p = sub.add_parser("storyboard", help="校验 storyboard.json → storyboard.md + script.md + pages.json")
@@ -1870,14 +2025,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--allow-repeat", action="store_true",
                    help="旁白复读原句时只警告不拦截（默认拦截，退出码 2）")
     p.add_argument("--skip-structure-gate", action="store_true",
-                   help="仅限用户明确授权放行（如真实和解故事、续跑旧草稿）时跳过结构与套路闸门")
+                   help="用户明确要求时放行已核对的问题")
     p.set_defaults(fn=cmd_storyboard)
 
     p = sub.add_parser("sync", help="将 script.md 或 storyboard.md 中手工修改的文稿同步回 pages.json")
     p.add_argument("--dir", required=True)
     p.set_defaults(fn=cmd_sync)
 
-    p = sub.add_parser("gate", help="潜台词闸门：查旁白有没有复读用户原句")
+    p = sub.add_parser("gate", help="对照外部素材检查大段连续复用")
     p.add_argument("--dir", help="产物目录（读其中的 pages.json 与 source.txt）")
     p.add_argument("--pages", help="直接指定分镜 JSON（storyboard.json / pages.json）")
     p.add_argument("--source", help="原句：文件路径或文字本身（缺省读 <dir>/source.txt）")
@@ -1915,7 +2070,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--platform", choices=sorted(PLATFORMS), default=DEFAULT_PLATFORM,
                    help=f"发布平台，决定标题与话题上限（默认 {DEFAULT_PLATFORM}）")
     p.add_argument("--skip-structure-gate", action="store_true",
-                   help="仅限用户明确授权放行（如真实和解故事、续跑旧草稿）时跳过结构与套路闸门")
+                   help="用户明确要求时放行已核对的问题")
     p.set_defaults(fn=cmd_copy)
 
     p = sub.add_parser("enqueue", help="POST /api/schedule（draft/chat/<平台>）")

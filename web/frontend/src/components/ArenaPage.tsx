@@ -7,18 +7,20 @@ import {
   fetchArenaStatus,
   pickArenaCandidate,
   fetchIdeas,
-  readLink,
+  saveStoryFeedback,
 } from '../lib/api';
 import type {
+  StorySource,
   ArenaModelOption,
   ArenaHistoryItem,
   ArenaStatusResp,
   ArenaCandidate,
 } from '../lib/api';
 
-type SimpleIdea = { id: string; title: string; url?: string; note?: string };
+type SimpleIdea = { id: string; title: string; source_url?: string; url?: string; note?: string };
 
 function extractIdeaUrl(it: SimpleIdea): string {
+  if (it.source_url) return it.source_url;
   if (it.url && /^https?:\/\//i.test(it.url.trim())) return it.url.trim();
   const m = (it.note || '').match(/https?:\/\/[^\s"'<>]+/i);
   return m ? m[0] : '';
@@ -26,6 +28,7 @@ function extractIdeaUrl(it: SimpleIdea): string {
 
 export interface ArenaLaunchPayload {
   nonce: number;
+  note?: string;
   text: string;
   url?: string;
 }
@@ -35,19 +38,26 @@ interface ArenaPageProps {
   onOpenOutput: (relPath: string) => void;
   launchPayload?: ArenaLaunchPayload | null;
   embedded?: boolean;
+  profile?: string;
+  onLaunchConsumed?: () => void;
 }
 
-type CardTab = 'story' | 'pages' | 'copy';
+type CardTab = 'story' | 'pages' | 'copy' | 'review';
 
-export default function ArenaPage({ onSendToChat, onOpenOutput, launchPayload, embedded }: ArenaPageProps) {
+export default function ArenaPage({ onSendToChat, onOpenOutput, launchPayload, embedded, profile, onLaunchConsumed }: ArenaPageProps) {
   const [selected, setSelected] = useState<string[]>([]);
   const [available, setAvailable] = useState<ArenaModelOption[]>([]);
   const [magpieErr, setMagpieErr] = useState<string | null>(null);
   const [customId, setCustomId] = useState('');
   const [savingCfg, setSavingCfg] = useState(false);
   const [cfgNotice, setCfgNotice] = useState('');
+  const [needsRestart, setNeedsRestart] = useState(false);
   const [showPicker, setShowPicker] = useState(true);
 
+  const [sourceType, setSourceType] = useState<StorySource>('external');
+  const [note, setNote] = useState('');
+  const [fromIdea, setFromIdea] = useState(false);
+  const [feedback, setFeedback] = useState<Record<string, string>>({});
   const [sourceText, setSourceText] = useState('');
   const [sourceUrl, setSourceUrl] = useState('');
   const [selectedIdeaTitle, setSelectedIdeaTitle] = useState('');
@@ -59,9 +69,9 @@ export default function ArenaPage({ onSendToChat, onOpenOutput, launchPayload, e
   const [starting, setStarting] = useState(false);
   const [runErr, setRunErr] = useState('');
 
-  const [cardTabs, setCardTabs] = useState<Record<number, CardTab>>({});
-  const [pickingIdx, setPickingIdx] = useState<number | null>(null);
-  const [pickResult, setPickResult] = useState<{ idx: number; ok: boolean; msg: string; dir: string } | null>(null);
+  const [cardTabs, setCardTabs] = useState<Record<string, CardTab>>({});
+  const [pickingIdx, setPickingIdx] = useState<string | null>(null);
+  const [pickResult, setPickResult] = useState<{ idx: string; ok: boolean; msg: string; dir: string } | null>(null);
 
   const pollTimer = useRef<number | null>(null);
   const lastNonce = useRef<number>(0);
@@ -69,6 +79,10 @@ export default function ArenaPage({ onSendToChat, onOpenOutput, launchPayload, e
   const loadConfig = async (): Promise<string[]> => {
     try {
       const res = await fetchArenaConfig();
+      if (!res.story_editor) {
+        setNeedsRestart(true);
+        return [];
+      }
       const sel = res.selected || [];
       setSelected(sel);
       setAvailable(res.available || []);
@@ -94,10 +108,10 @@ export default function ArenaPage({ onSendToChat, onOpenOutput, launchPayload, e
   };
 
   useEffect(() => {
-    void loadConfig();
+    if (!launchPayload) void loadConfig();
     void loadHistory(!launchPayload);
     fetchIdeas()
-      .then((list) => setIdeas((list || []).filter((x) => (x.title || '').length >= 80).slice(0, 30)))
+      .then((list) => setIdeas(list || []))
       .catch(() => {});
   }, []);
 
@@ -105,54 +119,31 @@ export default function ArenaPage({ onSendToChat, onOpenOutput, launchPayload, e
   useEffect(() => {
     if (!launchPayload || launchPayload.nonce === lastNonce.current) return;
     lastNonce.current = launchPayload.nonce;
-    let cancelled = false;
-    (async () => {
-      setRunErr('');
-      setPickResult(null);
-      setStarting(true);
+    onLaunchConsumed?.();
+    setSourceType('external');
+    setSourceText(launchPayload.text);
+    setSourceUrl(launchPayload.url || '');
+    setFromIdea(true);
+    setNote(launchPayload.note || '');
+    setSelectedIdeaTitle(launchPayload.text.slice(0, 36));
+    setRunErr('');
+    setPickResult(null);
+    setStarting(true);
+    void (async () => {
       try {
-        let finalText = (launchPayload.text || '').trim();
-        // 如果标题较短且带视频/网页链接，先尝试扒出口播正文
-        if (finalText.length < 100 && launchPayload.url && /^https?:\/\//i.test(launchPayload.url)) {
-          setSourceText(`${finalText}\n\n（正在读取原链接口播/正文，请稍候…）`);
-          try {
-            const lk = await readLink(launchPayload.url);
-            if (lk?.ok && (lk.text || '').trim()) {
-              finalText = `${finalText}\n\n${lk.text!.trim()}`;
-            }
-          } catch {
-            /* 读不到就保留原标题并继续 */
-          }
-        }
-        if (cancelled) return;
-        setSourceText(finalText);
-        setSourceUrl((launchPayload.url || '').trim());
-        setSelectedIdeaTitle(finalText.replace(/\s+/g, ' ').slice(0, 36));
-        const modelsToUse = selected.length > 0 ? selected : await loadConfig();
-        if (cancelled) return;
-        if (!modelsToUse.length) {
-          setRunErr('请先勾选至少 1 个参赛模型');
-          return;
-        }
-        const res = await runArena(finalText, modelsToUse, (launchPayload.url || '').trim());
-        if (cancelled) return;
-        setActiveDir(res.dir_name);
-        setStatus({
-          dir_name: res.dir_name,
-          running: true,
-          models: res.models,
-          source: finalText,
-          source_url: (launchPayload.url || '').trim(),
-          candidates: [],
+        const models = selected.length > 0 ? selected : await loadConfig();
+        if (!models.length) throw new Error('请先勾选至少一个模型');
+        const res = await runArena(launchPayload.text, models, launchPayload.url, {
+          from_idea: true, profile: profile || '图文故事', source_type: 'external', note: launchPayload.note || '',
         });
+        setActiveDir(res.dir_name);
         void loadHistory(false);
       } catch (e) {
-        if (!cancelled) setRunErr(e instanceof Error ? e.message : String(e));
+        setRunErr(e instanceof Error ? e.message : String(e));
       } finally {
-        if (!cancelled) setStarting(false);
+        setStarting(false);
       }
     })();
-    return () => { cancelled = true; };
   }, [launchPayload]);
 
   useEffect(() => {
@@ -161,12 +152,19 @@ export default function ArenaPage({ onSendToChat, onOpenOutput, launchPayload, e
       pollTimer.current = null;
     }
     if (!activeDir) return;
-
+    setStatus(null);
+    setPickResult(null);
+    setCardTabs({});
     let cancelled = false;
     const pull = async () => {
       try {
         const s = await fetchArenaStatus(activeDir);
         if (cancelled) return;
+        if (s.candidates.some(candidate => !candidate.candidate_id)) {
+          setNeedsRestart(true);
+          if (pollTimer.current) window.clearInterval(pollTimer.current);
+          return;
+        }
         setStatus(s);
         if (!s.running && pollTimer.current) {
           window.clearInterval(pollTimer.current);
@@ -250,7 +248,9 @@ export default function ArenaPage({ onSendToChat, onOpenOutput, launchPayload, e
     try {
       // 顺手记住当前选中的模型，避免下次打开忘掉
       await saveArenaConfig(selected).catch(() => {});
-      const res = await runArena(txt, selected, sourceUrl);
+      const res = await runArena(txt, selected, sourceUrl, {
+        profile: profile || '图文故事', note, source_type: sourceType, from_idea: fromIdea,
+      });
       setActiveDir(res.dir_name);
       setStatus({
         dir_name: res.dir_name,
@@ -268,31 +268,40 @@ export default function ArenaPage({ onSendToChat, onOpenOutput, launchPayload, e
     }
   };
 
-  const handlePick = async (idx: number, skipGate = false) => {
-    if (!activeDir) return;
+  const handlePick = async (candidate: ArenaCandidate, skipGate = false) => {
+    if (!activeDir || activeDir !== status?.dir_name) return;
+    const idx = candidate.candidate_id;
     setPickingIdx(idx);
     setPickResult(null);
     try {
-      const res = await pickArenaCandidate(activeDir, idx, { skip_structure_gate: skipGate });
+      const res = await pickArenaCandidate(activeDir, candidate.index, { candidate_id: idx, skip_structure_gate: skipGate });
       setPickResult({
-        idx,
-        ok: res.ok,
-        msg: res.ok ? `方案 #${idx} 已通过双闸门并落盘到 outputs/${res.dir_name}/` : (res.output || '未通过闸门检查'),
-        dir: res.dir_name,
+        idx, ok: res.ok, dir: res.dir_name,
+        msg: res.ok ? '已生成可编辑分镜和配文，可在上方切换查看。' : (res.output || '请核对编辑意见'),
       });
+      if (res.ok) {
+        const updated = await fetchArenaStatus(activeDir);
+        setStatus((prev) => prev?.dir_name === activeDir ? updated : prev);
+        setCardTabs((prev) => ({ ...prev, [idx]: 'pages' }));
+      }
     } catch (e) {
-      setPickResult({
-        idx,
-        ok: false,
-        msg: e instanceof Error ? e.message : String(e),
-        dir: activeDir,
-      });
+      setPickResult({ idx, ok: false, msg: e instanceof Error ? e.message : String(e), dir: activeDir });
     } finally {
       setPickingIdx(null);
     }
   };
 
-  const getTab = (idx: number): CardTab => cardTabs[idx] || 'story';
+  const saveExample = async (candidate: ArenaCandidate, kind: 'approved' | 'rejected') => {
+    const reason = kind === 'rejected' ? window.prompt('这次哪一点最不自然？下次遇到相似素材时会提醒编辑。') : '';
+    if (reason === null || (kind === 'rejected' && !reason.trim())) return;
+    const id = candidate.candidate_id;
+    try {
+      await saveStoryFeedback(activeDir, candidate, kind, reason);
+      setFeedback((prev) => ({ ...prev, [id]: kind === 'approved' ? '已收为好稿' : '已记录问题' }));
+    } catch (e) {
+      setFeedback((prev) => ({ ...prev, [id]: String(e) }));
+    }
+  };
 
   const cardStyle: React.CSSProperties = {
     background: 'var(--surface)',
@@ -314,16 +323,22 @@ export default function ArenaPage({ onSendToChat, onOpenOutput, launchPayload, e
   });
 
   const renderCandidateCard = (c: ArenaCandidate) => {
-    const tab = getTab(c.index);
+    const id = c.candidate_id;
+    const tab = cardTabs[id] || 'story';
     const g = c.gates;
     const d = c.data;
     const pages = d?.storyboard?.pages || [];
     const copy = d?.copy;
-    const sgOk = Boolean(g && g.structure_sb_passed && g.structure_cp_passed);
+    const pending = c.review?.verdict === 'pending';
+    const reviewNeeded = c.review?.verdict === 'revise' || c.copy_check?.passed === false;
+    const tabs: [CardTab, string][] = [['story', '整篇故事']];
+    if (c.review || c.layout_review || g) tabs.push(['review', '编辑意见']);
+    if (pages.length) tabs.push(['pages', '分镜 (' + pages.length + '页)']);
+    if (copy) tabs.push(['copy', '配文']);
 
     return (
       <div
-        key={c.index}
+        key={id}
         style={{
           ...cardStyle,
           display: 'flex',
@@ -339,41 +354,13 @@ export default function ArenaPage({ onSendToChat, onOpenOutput, launchPayload, e
               #{c.index} · {c.model}
             </div>
             <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 3 }}>
-              耗时 {c.elapsed_s}s · 结构 <b style={{ color: 'var(--text)' }}>{d?.storyboard?.structure_tag || c.assigned_tag}</b>
-              {d?.flavor ? ` · ${d.flavor}` : ''}
+              {c.elapsed_s}s · {d?.flavor || c.assigned_tag || '自由叙事'}
             </div>
           </div>
-          {c.ok ? (
-            <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', justifyContent: 'flex-end', flexShrink: 0 }}>
-              <span style={{
-                fontSize: 11, padding: '2px 7px', borderRadius: 6, fontWeight: 600,
-                background: g?.copy_gate_passed ? 'rgba(22,163,74,0.18)' : 'rgba(234,88,12,0.2)',
-                color: g?.copy_gate_passed ? '#16a34a' : '#ea580c',
-              }}>
-                查重{g?.copy_gate_passed ? '✓' : `×${g?.copy_gate_violations}`}
-              </span>
-              <span style={{
-                fontSize: 11, padding: '2px 7px', borderRadius: 6, fontWeight: 600,
-                background: sgOk ? 'rgba(22,163,74,0.18)' : 'rgba(220,38,38,0.2)',
-                color: sgOk ? '#16a34a' : '#dc2626',
-              }}>
-                反套路{sgOk ? '✓' : '×'}
-              </span>
-              <span style={{
-                fontSize: 11, padding: '2px 7px', borderRadius: 6, fontWeight: 500,
-                background: 'var(--surface-2)', color: 'var(--text)',
-                border: '1px solid var(--border)',
-              }}>
-                {pages.length}页 / P1:{g?.p1_chars ?? '-'}字
-              </span>
-            </div>
-          ) : (
-            <span style={{ fontSize: 11, padding: '2px 8px', borderRadius: 6, background: 'rgba(220,38,38,0.14)', color: '#b91c1c' }}>
-              失败
-            </span>
-          )}
+          {c.ok && <span style={{ fontSize: 12, color: pending || reviewNeeded ? 'var(--text)' : 'var(--text-secondary)' }}>
+            {c.picked ? '已采纳' : !c.review ? '历史稿' : pending ? '审稿未完成' : reviewNeeded ? '建议核对' : '已审阅'}
+          </span>}
         </div>
-
         {!c.ok ? (
           <div style={{ fontSize: 12, color: '#b91c1c', whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
             {c.error || '调用失败'}
@@ -381,16 +368,12 @@ export default function ArenaPage({ onSendToChat, onOpenOutput, launchPayload, e
         ) : (
           <>
             {/* 切换页签 */}
-            <div style={{ display: 'flex', gap: 6, borderBottom: '1px solid var(--border, rgba(0,0,0,0.08))', paddingBottom: 8 }}>
-              {([
-                ['story', '整篇故事'],
-                ['pages', `分镜 (${pages.length}页)`],
-                ['copy', '抖音配文'],
-              ] as [CardTab, string][]).map(([k, lbl]) => (
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, borderBottom: '1px solid var(--border, rgba(0,0,0,0.08))', paddingBottom: 8 }}>
+              {tabs.map(([k, lbl]) => (
                 <button
                   key={k}
                   type="button"
-                  onClick={() => setCardTabs((prev) => ({ ...prev, [c.index]: k }))}
+                  onClick={() => setCardTabs((prev) => ({ ...prev, [id]: k }))}
                   style={pillBtn(tab === k)}
                 >
                   {lbl}
@@ -409,6 +392,24 @@ export default function ArenaPage({ onSendToChat, onOpenOutput, launchPayload, e
               color: 'var(--text)',
             }}>
               {tab === 'story' && (d?.full_story || '（无完整故事稿）')}
+              {tab === 'review' && (
+                <div>
+                  {d?.note && <p>{d.note}</p>}
+                  {d?.additions && <p>新增细节 · {d.additions.join('、') || '作者未申报新增'}</p>}
+                  {c.review && <p>{c.review.model} 审阅 · {c.review.summary}</p>}
+                  {c.review?.issues.map((issue, i) => (
+                    <p key={i}>{issue.where} 「{issue.quote}」{issue.problem} {issue.suggestion}</p>
+                  ))}
+                  {c.layout_review && <p>分镜复审 · {c.layout_review.summary}</p>}
+                  {c.layout_review?.issues?.map((issue, i) => (
+                    <p key={i}>{issue.where} 「{issue.quote}」{issue.problem} {issue.suggestion}</p>
+                  ))}
+                  {c.layout_warnings?.map((msg, i) => <p key={i}>{msg}</p>)}
+                  {c.copy_check?.messages.map((msg, i) => <p key={i}>{msg}</p>)}
+                  {g && <p>历史记录 · 查重{g.copy_gate_passed ? '通过' : '需复核'}，分镜与配文{g.structure_sb_passed && g.structure_cp_passed ? '通过' : '需复核'}</p>}
+                  {Boolean(g?.quote_leak_pages?.length) && <p>旁白含引号的页码 · {g?.quote_leak_pages?.join('、')}</p>}
+                </div>
+              )}
               {tab === 'pages' && (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                   {pages.map((pg, i) => (
@@ -440,35 +441,41 @@ export default function ArenaPage({ onSendToChat, onOpenOutput, launchPayload, e
               )}
             </div>
 
+            {d?.full_story && <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', fontSize: 12 }}>
+              <button type="button" className="btn btn-sm" onClick={() => void saveExample(c, 'approved')}>收为好稿</button>
+              <button type="button" className="btn btn-sm" onClick={() => void saveExample(c, 'rejected')}>记录问题</button>
+              <span role="status">{feedback[id]}</span>
+            </div>}
             {/* 底部采纳操作 */}
             <div style={{ marginTop: 'auto', paddingTop: 8, borderTop: '1px solid var(--border, rgba(0,0,0,0.08))', display: 'flex', gap: 8, flexWrap: 'wrap' }}>
               <button
                 type="button"
                 className="btn btn-primary"
-                disabled={pickingIdx !== null}
-                onClick={() => void handlePick(c.index, false)}
+                disabled={pickingIdx !== null || Boolean(status?.running) || c.picked}
+                onClick={() => void handlePick(c)}
                 style={{ fontSize: 12, padding: '6px 12px' }}
               >
-                {pickingIdx === c.index ? '采纳落盘中…' : `采纳方案 #${c.index}`}
+                {pickingIdx === id ? '分镜与审稿中…' : c.picked ? '已采纳' : pages.length ? '采纳此稿' : '采纳并生成分镜'}
               </button>
-              {pickResult && pickResult.idx === c.index && !pickResult.ok && (
+              {pickResult && pickResult.idx === id && !pickResult.ok && c.copy_check?.passed !== false
+                && /有待核实的编辑意见|分镜待核实|分镜检查/.test(pickResult.msg) && (
                 <button
                   type="button"
                   className="btn"
                   disabled={pickingIdx !== null}
-                  onClick={() => void handlePick(c.index, true)}
+                  onClick={() => void handlePick(c, true)}
                   style={{ fontSize: 12, padding: '6px 10px' }}
                 >
-                  人工放行落盘
+                  已核对，保留此稿
                 </button>
               )}
-              {pickResult && pickResult.idx === c.index && pickResult.ok && (
+              {(c.picked || (pickResult && pickResult.idx === id && pickResult.ok)) && (
                 <>
                   <button
                     type="button"
                     className="btn"
                     style={{ fontSize: 12, padding: '6px 10px' }}
-                    onClick={() => onSendToChat(`请对 outputs/${pickResult.dir} 直接使用 baicatcha 生图（默认走 API，封面带字），检查图片后整理交付草稿并进发布队列。`)}
+                    onClick={() => onSendToChat(`请对 outputs/${activeDir} 直接使用 baicatcha 生图（默认走 API，封面带字），检查图片后整理交付草稿并进发布队列。`)}
                   >
                     去对话页直接生图 →
                   </button>
@@ -476,7 +483,7 @@ export default function ArenaPage({ onSendToChat, onOpenOutput, launchPayload, e
                     type="button"
                     className="btn"
                     style={{ fontSize: 12, padding: '6px 10px' }}
-                    onClick={() => onOpenOutput(pickResult.dir)}
+                    onClick={() => onOpenOutput(activeDir)}
                   >
                     查看产物
                   </button>
@@ -484,7 +491,7 @@ export default function ArenaPage({ onSendToChat, onOpenOutput, launchPayload, e
               )}
             </div>
 
-            {pickResult && pickResult.idx === c.index && (
+            {pickResult && pickResult.idx === id && (
               <div style={{
                 fontSize: 12,
                 padding: '6px 8px',
@@ -503,6 +510,15 @@ export default function ArenaPage({ onSendToChat, onOpenOutput, launchPayload, e
     );
   };
 
+  if (needsRestart) {
+    return (
+      <div role="status" style={{ margin: 24, ...cardStyle }}>
+        <strong>多模型赛马需要新版后台</strong>
+        <p>请双击桌面的「Easel 工作台」。启动器会加载更新，再回到这里刷新页面。</p>
+      </div>
+    );
+  }
+
   return (
     <div
       className={embedded ? undefined : 'page-scroll'}
@@ -518,7 +534,7 @@ export default function ArenaPage({ onSendToChat, onOpenOutput, launchPayload, e
         <div>
           {!embedded && <h2 style={{ margin: 0, fontSize: 20 }}>多模型赛马比稿</h2>}
           <div style={{ fontSize: 13, color: 'var(--text-secondary, #666)', marginTop: embedded ? 0 : 4 }}>
-            一份素材同时交给多个模型出故事、切分镜、写配文，并排挑出最满意的再送去生图。
+            先比较完整故事和编辑意见，采纳后生成分镜与配文。
           </div>
         </div>
         <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
@@ -662,7 +678,10 @@ export default function ArenaPage({ onSendToChat, onOpenOutput, launchPayload, e
               onChange={(e) => {
                 const it = ideas.find((x) => x.id === e.target.value);
                 if (it) {
+                  setSourceType('external');
                   setSourceText(it.title);
+                  setFromIdea(true);
+                  setNote(it.note || '');
                   setSourceUrl(extractIdeaUrl(it));
                   setSelectedIdeaTitle(it.title.replace(/\s+/g, ' ').slice(0, 32));
                 }
@@ -673,7 +692,7 @@ export default function ArenaPage({ onSendToChat, onOpenOutput, launchPayload, e
                 background: 'var(--surface)', color: 'var(--text)',
               }}
             >
-              <option value="">从选题库长故事素材里挑一条填入…</option>
+              <option value="">从选题库选择素材…</option>
               {ideas.map((it) => (
                 <option key={it.id} value={it.id}>
                   {it.title.slice(0, 32)}…
@@ -682,11 +701,26 @@ export default function ArenaPage({ onSendToChat, onOpenOutput, launchPayload, e
             </select>
           )}
         </div>
+        <label style={{ display: 'flex', gap: 8, alignItems: 'center', margin: '8px 0 12px', fontSize: 13 }}>
+          素材类型
+          <select value={sourceType} onChange={e => setSourceType(e.target.value as StorySource)}>
+            <option value="external">外部素材改编</option>
+            <option value="own">本人原稿</option>
+            <option value="submission">授权投稿</option>
+            <option value="fiction">虚构创作</option>
+          </select>
+          <span style={{ color: 'var(--text-secondary)' }}>画像 · {profile || '图文故事'}</span>
+        </label>
         <textarea
           rows={4}
           value={sourceText}
-          onChange={(e) => { setSourceText(e.target.value); setSelectedIdeaTitle(''); }}
-          placeholder="把真实故事文案粘贴到这里（建议完整故事正文，避免只丢一句空标题）…"
+          onChange={(e) => {
+            setSourceText(e.target.value);
+            setSelectedIdeaTitle('');
+            setFromIdea(false);
+            setSourceUrl('');
+          }}
+          placeholder="粘贴故事正文或作品链接，虚构创作可提供题面。"
           style={{
             width: '100%', boxSizing: 'border-box', padding: 10, borderRadius: 8, fontSize: 13, lineHeight: 1.6,
             border: '1px solid var(--border-strong)',
@@ -694,6 +728,10 @@ export default function ArenaPage({ onSendToChat, onOpenOutput, launchPayload, e
             resize: 'vertical',
           }}
         />
+        <label style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 8, fontSize: 13 }}>
+          编辑备注
+          <input value={note} onChange={e => setNote(e.target.value)} placeholder="选填，写你希望保留的语气或重点" style={{ flex: 1, minWidth: 0, padding: 8 }} />
+        </label>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 10, gap: 10, flexWrap: 'wrap' }}>
           <div style={{ fontSize: 12, color: 'var(--text-secondary, #666)' }}>
             当前上场：{selected.join('  /  ') || '未选模型'}
@@ -707,7 +745,7 @@ export default function ArenaPage({ onSendToChat, onOpenOutput, launchPayload, e
               onClick={() => void handleStartRun()}
               style={{ padding: '8px 18px', fontSize: 13, fontWeight: 600 }}
             >
-              {starting ? '正在启动…' : status?.running ? '赛马并发运行中…' : `开始并发赛马（${selected.length} 个模型）`}
+              {starting ? '正在核对素材…' : status?.running ? '赛马并发运行中…' : `开始并发赛马（${selected.length} 个模型）`}
             </button>
           </div>
         </div>
@@ -730,6 +768,18 @@ export default function ArenaPage({ onSendToChat, onOpenOutput, launchPayload, e
             )}
           </div>
 
+          {status.plan?.matches && (
+            <div style={{ ...cardStyle, lineHeight: 1.7, fontSize: 13 }}>
+              <b>{status.plan.focus || '写法匹配'}</b>
+              {status.plan.matches.length === 0 && <div>自由讲述 · 没有需要套用的写法</div>}
+              {status.plan.matches.map(match => (
+                <div key={match.id}>
+                  <b>{match.name}</b> · {match.level === 'partial' ? '借用局部' : '整体贴合'} · {match.use}
+                  <div style={{ color: 'var(--text-secondary)' }}>原文「{match.evidence.join('」「')}」</div>
+                </div>
+              ))}
+            </div>
+          )}
           {status.source && (
             <div style={{
               ...cardStyle,
@@ -740,7 +790,7 @@ export default function ArenaPage({ onSendToChat, onOpenOutput, launchPayload, e
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 6, flexWrap: 'wrap' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
                   <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-secondary)' }}>
-                    本轮选取的原素材（{status.source.length} 字）
+                    {status.source_origin || '原始素材'} · {status.source.length} 字 · {status.profile || '图文故事'}
                   </div>
                   {status.source_url && (
                     <a
@@ -770,6 +820,9 @@ export default function ArenaPage({ onSendToChat, onOpenOutput, launchPayload, e
                     className="btn"
                     onClick={() => {
                       setSourceText(status.source);
+                      setFromIdea(false);
+                      setSourceType(status.source_type || 'external');
+                      setNote(status.note || '');
                       setSourceUrl(status.source_url || '');
                       setSelectedIdeaTitle(status.source.replace(/\s+/g, ' ').slice(0, 32));
                     }}
@@ -801,7 +854,7 @@ export default function ArenaPage({ onSendToChat, onOpenOutput, launchPayload, e
                 <div key={`pending-${idx}`} style={{ ...cardStyle, opacity: 0.7 }}>
                   <div style={{ fontWeight: 600, fontSize: 14 }}>#{idx} · {m}</div>
                   <div style={{ fontSize: 12, color: 'var(--text-secondary, #666)', marginTop: 12 }}>
-                    正在并发生成故事 + 分镜 + 配文…
+                    正在撰写和审阅故事…
                   </div>
                 </div>
               ))}

@@ -1,21 +1,13 @@
 #!/usr/bin/env python3
-"""arena.py — 多模型并发比稿（同一素材同时调多个模型出故事+分镜+配文，挑最满意的进 baicatcha）。
-
-用法：
-  # 1. 并发比稿（默认 4 个本机 Magpie 模型，也可 --models 自定义）
-  py -3 skills/builtin/baicatcha/scripts/arena.py run --dir outputs/viral-xxx
-  py -3 skills/builtin/baicatcha/scripts/arena.py run --dir outputs/viral-xxx --models qwenwork/glm-5.4,gpt/gpt-6.2-astra,qwenwork/qwen4-max,dumate/kimi-k31
-
-  # 2. 采纳第 N 份（1 开始），自动落盘 work/storyboard.json + work/copy.json 并跑双闸门
-  py -3 skills/builtin/baicatcha/scripts/arena.py pick --dir outputs/viral-xxx --index 2
-
-  # 3. 列出当前 Magpie 在线可用模型
-  py -3 skills/builtin/baicatcha/scripts/arena.py models
-"""
+"""按原文匹配讲法，多模型比稿与独立审稿，采纳后再切页。"""
 from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import hashlib
+import random
+import tempfile
+import uuid
 import json
 import os
 import re
@@ -34,12 +26,14 @@ except Exception:
     pass
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-SKILL_ROOT = SCRIPT_DIR.parent
-PROJECT_ROOT = SKILL_ROOT.parents[2]
 sys.path.insert(0, str(SCRIPT_DIR))
 
 import copy_gate  # noqa: E402
-import structure_gate  # noqa: E402
+import story_editor as editor
+import viral_pipeline as vp
+
+PROJECT_ROOT = vp.ROOT
+from arena_store import candidates, current_batch, project_lock, read_json, resolve, write_file
 
 DEFAULT_MODELS = [
     "qwenwork/glm-5.4",
@@ -229,209 +223,136 @@ def _extract_json(raw: str) -> dict:
     return json.loads(s)
 
 
-def _recent_tags(out_dir: Path, lookback: int = 2) -> list[str]:
-    siblings = sorted(
-        (p for p in out_dir.parent.glob("viral-*/manifest.json")
-         if p.parent.resolve() != out_dir.resolve()),
-        key=lambda p: p.stat().st_mtime, reverse=True,
-    )[:lookback]
-    tags: list[str] = []
-    for p in siblings:
-        try:
-            t = str(json.loads(p.read_text(encoding="utf-8-sig")).get("structure_tag", "")).strip().upper()
-            if t:
-                tags.append(t)
-        except Exception:
-            pass
-    return tags
+def ask(model: str, instruction: str, payload: dict) -> dict:
+    base, key = ('', '') if model.startswith('agy/') else _load_magpie_config()
+    raw, _ = _call_model(base, key, model, instruction, json.dumps(payload, ensure_ascii=False))
+    result = _extract_json(raw)
+    if not isinstance(result, dict):
+        raise ValueError('模型未返回可读的故事对象。')
+    return result
 
 
-def _build_prompts(source: str, assigned_tag: str, recent_tags: list[str]) -> tuple[str, str]:
-    examples_p = SKILL_ROOT / "references" / "story-examples.md"
-    anti_p = PROJECT_ROOT / "profiles" / "图文故事" / "anti-template.md"
-    examples = examples_p.read_text(encoding="utf-8", errors="ignore") if examples_p.is_file() else ""
-    anti = anti_p.read_text(encoding="utf-8", errors="ignore") if anti_p.is_file() else ""
-
-    system_prompt = f"""你是一名顶尖的抖音彩铅手绘图文故事作者。
-你必须严格遵守以下标杆味型与反套路红线，且最终**只输出一个合法 JSON 对象**（不要输出任何多余解释）：
-
-=== 标杆味型库 ===
-{examples}
-
-=== 反套路与黑名单清单 ===
-{anti}
-
-=== 硬性排版红线 ===
-1. 先一口气写出 300-500 字连贯第一人称大白话完整故事（放入 full_story），再按呼吸感切成 10-16 页分镜（pages）。
-2. P1 封面旁白（narration）控制在 25-35 字以内，一秒看清冲突。
-3. 人物开口说的话一律只放进 dialogues 嘴边气泡框，顶部 narration 绝不重复写引号台词。
-4. 严禁照抄原素材超过 14 字的连续整句，换顺口自然的大白话叙述。
-5. 严禁凭空编造原素材没有的童年闪回、强行反转或治愈结局；绝不出现任何黑名单词（抱抱小时候、重养、和解、释怀、底气、犯不着、都过去了、原谅、爱自己等）和“不是A而是B / 不是……只是……”反衬式重构。
-6. 配文（copy.body）与图分工：图已经演完的故事细节配文不再复述，配文写 200-400 字、分短段、严格按指定结构标签 {assigned_tag} 写，留开口位、不喊“评论区聊聊”。title 必须带 1-2 个 emoji 且 ≤30 字，tags 3-5 个。
-"""
-
-    avoid_note = f"（最近 2 篇已用过：{'、'.join(recent_tags)}，已为你避开）" if recent_tags else ""
-    user_prompt = f"""请把下面这份原始素材二创成一套抖音彩铅图文故事（本场分配给你的配文结构标签是 **{assigned_tag}** {avoid_note}）：
-
-【原始素材】
-{source}
-
-请严格按以下 JSON 结构返回（只输出 JSON）：
-{{
-  "flavor": "选用的味型名称（5 种味型之一）",
-  "opening_style": "选用的开头方式（最狠现场倒叙 / 平静日常顺叙 / 小物件切入）",
-  "full_story": "300-500字第一人称大白话连贯完整故事稿",
-  "storyboard": {{
-    "topic": "一句话主题",
-    "structure_tag": "{assigned_tag}",
-    "source_summary": "50字内原文摘要",
-    "analysis": {{"素材依据": "...", "选定味型": "..."}},
-    "rewrite": {{"本篇选择": "..."}},
-    "characters": [
-      {{"name": "角色名", "role": "身份年龄", "look_zh": "中文固定外观", "look_en": "English fixed look"}}
-    ],
-    "theme_color": "米白纸底 + 配色基调",
-    "pages": [
-      {{
-        "kind": "cover",
-        "cast": ["角色名"],
-        "title": "页标题",
-        "lines": [],
-        "visual_zh": "具体彩铅画面描述",
-        "visual_en": "English illustration scene",
-        "narration": "顶部旁白（P1 限 25-35 字，不含引号台词）",
-        "dialogues": [{{"speaker": "角色名", "text": "嘴边气泡台词"}}],
-        "theme_color": "#FFFDF8"
-      }}
-    ]
-  }},
-  "copy": {{
-    "structure_tag": "{assigned_tag}",
-    "title": "带1-2个emoji的抖音标题（≤30字）",
-    "body": "200-400字分段配文（按 {assigned_tag} 写，不复述图内细节，零黑名单，零反衬式重构）",
-    "tags": ["话题1", "话题2", "话题3", "话题4"],
-    "note": "一句话说明本版亮点"
-  }}
-}}"""
-    return system_prompt, user_prompt
+def review(model: str, payload: dict) -> dict:
+    report = ask(model, editor.REVIEWER, payload)
+    issues = report.get('issues')
+    if (report.get('verdict') not in ('pass', 'revise') or not isinstance(issues, list)
+            or not isinstance(report.get('summary'), str) or not report['summary'].strip()
+            or any(not isinstance(i, dict) or not isinstance(i.get('problem'), str)
+                   or any(not isinstance(i.get(k, ''), str) for k in ('where', 'quote', 'suggestion'))
+                   for i in issues)):
+        raise ValueError('编辑未给出完整审稿结论。')
+    if any(i.get('severity') == 'block' for i in issues):
+        report['verdict'] = 'revise'
+    report['model'] = model
+    return report
 
 
-def _run_one(idx: int, model: str, base: str, key: str, out_dir: Path, source: str,
-             assigned_tag: str, recent_tags: list[str]) -> dict:
-    t0 = time.time()
-    sys_p, usr_p = _build_prompts(source, assigned_tag, recent_tags)
-    res: dict = {
-        "index": idx,
-        "model": model,
-        "assigned_tag": assigned_tag,
-        "ok": False,
-        "elapsed_s": 0.0,
-        "endpoint": "",
-        "error": "",
-    }
+def _run_one(index: int, model: str, reviewer: str, context: dict, direction: dict) -> dict:
+    start = time.monotonic()
+    item = {'index': index, 'model': model, 'reviewer': reviewer, 'ok': False,
+            'direction': direction, 'assigned_tag': direction['name']}
     try:
-        raw, ep = _call_model(base, key, model, sys_p, usr_p)
-        res["endpoint"] = ep
-        parsed = _extract_json(raw)
-        sb = parsed.get("storyboard") or {}
-        cp = parsed.get("copy") or {}
-        pages = sb.get("pages") or []
-        if not pages or not cp.get("body"):
-            raise ValueError("返回的 JSON 缺少 storyboard.pages 或 copy.body")
-
-        tag = str(sb.get("structure_tag") or assigned_tag).strip().upper()
-        sb["structure_tag"] = tag
-        cp["structure_tag"] = tag
-
-        # 自动跑两道机械闸门体检（只记报告，不中断其他模型）
-        cg = copy_gate.check(source, pages)
-        body = str(cp.get("body", "")).strip()
-        paras = [p.strip() for p in re.split(r"\n\s*\n", body) if p.strip()]
-        opening = paras[0] if paras else body
-        sg_sb = structure_gate.check(out_dir, tag, pages=pages)
-        sg_cp = structure_gate.check(out_dir, tag, ending_text=body, opening_text=opening)
-
-        # 额外检查 P1 字数与旁白引号对白泄漏
-        p1_len = len(re.sub(r"\s", "", str(pages[0].get("narration", ""))))
-        quote_leak = [i + 1 for i, pg in enumerate(pages)
-                      if any(q in str(pg.get("narration", "")) for q in ("“", "「", '"'))]
-
-        res.update({
-            "ok": True,
-            "data": parsed,
-            "gates": {
-                "copy_gate_passed": cg["passed"],
-                "copy_gate_violations": len(cg.get("violations") or []),
-                "structure_sb_passed": sg_sb["passed"],
-                "structure_cp_passed": sg_cp["passed"],
-                "structure_violations": (sg_sb.get("violations") or []) + (sg_cp.get("violations") or []),
-                "p1_chars": p1_len,
-                "quote_leak_pages": quote_leak,
-            },
-        })
-    except Exception as e:
-        res["error"] = str(e)
-    res["elapsed_s"] = round(time.time() - t0, 1)
-    return res
+        draft = ask(model, editor.WRITER, {**context, '讲述方向': direction})
+        story = draft.get('full_story')
+        if not isinstance(story, str) or not story.strip():
+            raise ValueError('没有收到完整正文。')
+        additions = draft.get('additions') or []
+        item['data'] = {'full_story': story.strip(), 'flavor': direction['name'],
+                        'note': str(draft.get('note') or ''),
+                        'additions': [str(x) for x in additions] if isinstance(additions, list) else [str(additions)]}
+        source = context['原始素材']
+        check = copy_gate.check(source, [{'narration': story}], kind=context['kind'])
+        item['copy_check'] = {'passed': check['passed'], 'messages': [reason for v in check['violations']
+                                                                     for reason in v['violations']]}
+        item['ok'] = True
+        try:
+            item['review'] = review(reviewer, {'原始素材': source, '类型': context['类型'],
+                                               '正文': story, '自述新增': additions})
+        except Exception as error:
+            item['review'] = {'model': reviewer, 'verdict': 'pending', 'issues': [],
+                              'summary': '编辑未完成，待复核。' + str(error)[:160]}
+    except Exception as exc:
+        item['error'] = str(exc)[:360]
+    item['elapsed_s'] = round(time.monotonic() - start, 1)
+    return item
 
 
-def _write_compare_md(arena_dir: Path, results: list[dict]) -> Path:
-    lines = ["# 多模型比稿对比表", ""]
-    lines.append("| 编号 | 模型 | 耗时 | 结构 | 页数 | 查重闸门 | 反套路闸门 | P1字数 | 备注 |")
-    lines.append("|---|---|---|---|---|---|---|---|---|")
-    for r in results:
-        if not r["ok"]:
-            lines.append(f"| #{r['index']} | `{r['model']}` | {r['elapsed_s']}s | {r['assigned_tag']} | - | ❌ | ❌ | - | 失败：{r['error'][:60]} |")
+def _comparison(folder: Path, plan: dict) -> str:
+    lines = ['# 故事比稿', '', '原文重点：' + str(plan['focus']), '']
+    for match in plan['matches']:
+        lines.append(f"- {match['name']} · {match['use']}（{' / '.join(match['evidence'])}）")
+    if not plan['matches']:
+        lines.append('自由讲述，按原事展开。')
+    for row in candidates(folder):
+        lines.extend(['', f"## 第 {row['index']} 稿 · {row['model']} · {row['assigned_tag']}",
+                      '', '稿件 ID ' + row['candidate_id'], ''])
+        if not row['ok']:
+            lines.append(row['error'])
             continue
-        g = r["gates"]
-        d = r["data"]
-        pages = d["storyboard"]["pages"]
-        cg_icon = "✅" if g["copy_gate_passed"] else f"❌({g['copy_gate_violations']})"
-        sg_ok = g["structure_sb_passed"] and g["structure_cp_passed"]
-        sg_icon = "✅" if sg_ok else "❌"
-        leak = f"旁白含引号P{g['quote_leak_pages']}" if g["quote_leak_pages"] else "干净"
-        lines.append(
-            f"| #{r['index']} | `{r['model']}` | {r['elapsed_s']}s | {d['storyboard']['structure_tag']} "
-            f"| {len(pages)}页 | {cg_icon} | {sg_icon} | {g['p1_chars']}字 | {d.get('flavor', '')} · {leak} |"
-        )
-    lines.append("")
+        data = row['data']
+        lines.extend([data['full_story'], '', '新增：' + ('、'.join(data['additions']) or '未申报新增'),
+                      '编辑：' + row['review']['summary'], *row['copy_check']['messages']])
+        for issue in row['review']['issues']:
+            lines.append('- ' + ' · '.join(str(issue.get(k, '')) for k in ('where', 'quote', 'problem', 'suggestion')))
+    return '\n'.join(lines) + '\n'
 
-    for r in results:
-        lines.append(f"---")
-        lines.append(f"## 方案 #{r['index']} · `{r['model']}`（{r['elapsed_s']}s）")
-        if not r["ok"]:
-            lines.append(f"> ❌ 调用失败：`{r['error']}`")
-            lines.append("")
-            continue
-        d = r["data"]
-        g = r["gates"]
-        sb = d["storyboard"]
-        cp = d["copy"]
-        pages = sb["pages"]
-        lines.append(f"- **味型 / 开头 / 配文体**：{d.get('flavor', '—')} / {d.get('opening_style', '—')} / `{sb['structure_tag']}`")
-        if g["structure_violations"]:
-            lines.append(f"- **闸门提示**：`{json.dumps(g['structure_violations'], ensure_ascii=False)}`")
-        lines.append("")
-        lines.append("### 整篇故事稿")
-        lines.append(d.get("full_story", "（无）"))
-        lines.append("")
-        lines.append("### 逐页分镜速览（顶部旁白 + 嘴边气泡）")
-        for i, pg in enumerate(pages, 1):
-            dlgs = " / ".join(f"{x.get('speaker','')}：「{x.get('text','')}」" for x in (pg.get("dialogues") or []))
-            tail = f" ｜ 气泡：{dlgs}" if dlgs else ""
-            lines.append(f"{i}. **P{i}**：{pg.get('narration', '')}{tail}")
-        lines.append("")
-        lines.append("### 抖音配文")
-        lines.append(f"**{cp.get('title', '')}**")
-        lines.append("")
-        lines.append(cp.get("body", ""))
-        lines.append("")
-        lines.append(" ".join(f"#{t.lstrip('#')}" for t in (cp.get("tags") or [])))
-        lines.append("")
 
-    out_p = arena_dir / "compare.md"
-    out_p.write_text("\n".join(lines), encoding="utf-8")
-    return out_p
+def cmd_run(a) -> int:
+    out = Path(a.dir)
+    source = (out / 'source.txt').read_text(encoding='utf-8-sig').strip()
+    arena = out / 'arena'
+    with project_lock(arena):
+        meta = read_json(arena / 'meta.json', {})
+        models = [x.strip() for x in a.models.split(',') if x.strip()] if a.models else _load_configured_models()
+        models = list(dict.fromkeys(models))
+        if not source or not models:
+            raise ValueError('请提供故事正文并选择模型。')
+        manifest = read_json(out / 'manifest.json', {})
+        profile = a.profile or meta.get('profile') or manifest.get('profile') or '图文故事'
+        kind = a.kind or meta.get('source_type') or manifest.get('source_type') or 'external'
+        note = meta.get('note', '')
+        profile_text = editor.load_profile(PROJECT_ROOT, profile)
+        if kind != 'fiction' and (len(editor.compact(re.sub(r'#\S+', '', source))) < 5
+                                  or source.startswith(('http://', 'https://')) and ' ' not in source and '\n' not in source):
+            raise ValueError('素材缺少具体事件，请补充正文。')
+        planner_input = {'原始素材': source, '类型': editor.KINDS[kind], '备注': note,
+                         '写法库': {k: v['fit'] for k, v in editor.METHODS.items()}}
+        for model in models:
+            try:
+                assessment = ask(model, editor.PLANNER, planner_input)
+                break
+            except Exception as exc:
+                print(f'素材评估暂不可用 {model}：{str(exc)[:100]}', file=sys.stderr)
+        else:
+            raise ValueError('已选模型均未完成素材评估，请重试。')
+        plan = editor.plan_from_source(source, assessment, kind)
+        plan.update(profile=profile, kind=kind, source_hash=hashlib.sha256(source.encode()).hexdigest())
+        batch = uuid.uuid4().hex
+        folder = arena / 'runs' / batch
+        write_file(folder / 'plan.json', plan)
+        write_file(arena / 'meta.json', {**meta, 'models': models, 'profile': profile, 'source_type': kind})
+        write_file(arena / 'current.json', {'batch': batch})
+        context = {'原始素材': source, '类型': editor.KINDS[kind], 'kind': kind, '编辑备注': note,
+                   '画像': profile_text, '原文依据': plan['facts'], '情绪': plan['focus'], '未知': plan['unknowns'],
+                   '相关语感与改稿记录': editor.related_samples(PROJECT_ROOT, profile, source)}
+        options = editor.directions(plan, len(models))
+        # 讲法随素材配对，轮换作者，模型排序不决定写法。
+        random.SystemRandom().shuffle(options)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(models)) as pool:
+            jobs = [pool.submit(_run_one, idx, model, models[idx % len(models)], context, direction)
+                    for idx, (model, direction) in enumerate(zip(models, options), 1)]
+            for task in concurrent.futures.as_completed(jobs):
+                row = task.result()
+                write_file(folder / f"cand_{row['index']}_{uuid.uuid4().hex}.json", row)
+                print(f"第 {row['index']} 稿 {row['model']} · {row['assigned_tag']} · {row.get('error', '完成')}")
+        rows = candidates(folder)
+        summary = [{k: value for k, value in row.items() if k != 'data'} for row in rows]
+        compare = _comparison(folder, plan)
+        for target in (folder, arena):
+            write_file(target / 'summary.json', summary)
+            write_file(target / 'compare.md', compare)
+        print(arena / 'compare.md')
+        return 0 if any(row['ok'] for row in rows) else 1
 
 
 def cmd_models(_a) -> int:
@@ -443,80 +364,118 @@ def cmd_models(_a) -> int:
     return 0
 
 
-def cmd_run(a) -> int:
-    out_dir = Path(a.dir)
-    src_p = out_dir / "source.txt"
-    if not src_p.is_file():
-        print(f"ERROR: 找不到素材文件 {src_p}（请先执行 viral_pipeline.py ingest）", file=sys.stderr)
-        return 2
-    source = src_p.read_text(encoding="utf-8-sig").strip()
-    base, key = _load_magpie_config()
+def _layout(rec: dict, plan: dict, source: str, platform: str) -> tuple[dict, dict, dict]:
+    data = rec['data']
+    if data.get('storyboard') and data.get('copy'):
+        return data['storyboard'], data['copy'], {'verdict': 'legacy', 'summary': '历史版本，保留原分镜。'}
+    units = editor.story_units(data['full_story'])
+    payload = {'编号正文': dict(enumerate(units, 1)), '平台': platform,
+               '画像': editor.load_profile(PROJECT_ROOT, plan['profile']), '类型': editor.KINDS[plan['kind']],
+               '原文依据': plan['facts'], '标题和话题上限': vp.PLATFORMS[platform]}
+    for attempt in range(2):
+        layout = ask(rec['model'], editor.LAYOUT, payload)
+        try:
+            board, copy = editor.assemble(layout, units, plan, rec['assigned_tag'])
+            break
+        except (KeyError, TypeError, ValueError) as exc:
+            if attempt:
+                raise
+            payload['上次格式问题'] = str(exc)
+    report = review(rec['reviewer'], {'素材': source, '类型': payload['类型'], '已选正文': data['full_story'],
+                                      '分镜': board['pages'], '配文': copy})
+    return board, copy, report
 
-    models = [m.strip() for m in a.models.split(",") if m.strip()] if a.models else _load_configured_models()
-    recent = _recent_tags(out_dir, lookback=2)
-    pool = [t for t in ("V2", "V3", "V4", "V6", "V5", "V1") if t not in recent] or ["V2", "V3", "V4", "V6"]
-    assigned = [pool[i % len(pool)] for i in range(len(models))]
 
-    arena_dir = out_dir / "arena"
-    arena_dir.mkdir(parents=True, exist_ok=True)
-    print(f"[arena] 开始并发比稿：{len(models)} 个模型同时运行（避开近期结构：{recent or '无'}）")
-    for i, (m, t) in enumerate(zip(models, assigned), 1):
-        print(f"  #{i} {m}  -> 分配结构 {t}")
-
-    results: list[dict] = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=len(models)) as ex:
-        futs = [
-            ex.submit(_run_one, i, m, base, key, out_dir, source, t, recent)
-            for i, (m, t) in enumerate(zip(models, assigned), 1)
-        ]
-        for f in concurrent.futures.as_completed(futs):
-            r = f.result()
-            results.append(r)
-            safe = re.sub(r"[^a-zA-Z0-9._-]+", "_", r["model"])
-            (arena_dir / f"cand_{r['index']}_{safe}.json").write_text(
-                json.dumps(r, ensure_ascii=False, indent=2), encoding="utf-8"
-            )
-            status = "OK" if r["ok"] else f"FAIL: {r['error'][:80]}"
-            print(f"  [完成] #{r['index']} {r['model']} ({r['elapsed_s']}s) -> {status}")
-
-    results.sort(key=lambda x: x["index"])
-    (arena_dir / "summary.json").write_text(
-        json.dumps([{k: v for k, v in r.items() if k != "data"} for r in results], ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
-    cmp_p = _write_compare_md(arena_dir, results)
-    ok_cnt = sum(1 for r in results if r["ok"])
-    print(f"\n[arena] 比稿完成：{ok_cnt}/{len(results)} 个模型成功 -> {cmp_p}")
-    return 0 if ok_cnt > 0 else 1
+def _commit(stage: Path, out: Path):
+    files = [f.relative_to(stage) for f in stage.rglob('*') if f.is_file() and f.name != 'source.txt']
+    files.sort(key=lambda name: name.name == 'manifest.json')
+    old = {}
+    moved = {}
+    total = len(read_json(stage / 'pages.json')['pages'])
+    archive = out / 'work' / 'previous-images' / uuid.uuid4().hex
+    try:
+        for image in (out / 'images').glob('page_*.png'):
+            page = re.fullmatch(r'page_(\d+)\.png', image.name)
+            if page and int(page[1]) > total:
+                archive.mkdir(parents=True, exist_ok=True)
+                os.replace(image, archive / image.name)
+                moved[image] = archive / image.name
+        for name in files:
+            target = out / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            old[name] = target.read_bytes() if target.is_file() else None
+            os.replace(stage / name, target)
+    except OSError:
+        for image, archived in moved.items():
+            os.replace(archived, image)
+        for name, value in old.items():
+            if value is None:
+                (out / name).unlink(missing_ok=True)
+            else:
+                (out / name).write_bytes(value)
+        raise
 
 
 def cmd_pick(a) -> int:
-    out_dir = Path(a.dir)
-    arena_dir = out_dir / "arena"
-    matches = sorted(arena_dir.glob(f"cand_{a.index}_*.json"))
-    if not matches:
-        print(f"ERROR: 找不到方案 #{a.index}（请检查 {arena_dir}）", file=sys.stderr)
-        return 2
-    rec = json.loads(matches[0].read_text(encoding="utf-8"))
-    if not rec.get("ok") or not rec.get("data"):
-        print(f"ERROR: 方案 #{a.index} 本身生成失败，无法采纳", file=sys.stderr)
-        return 2
-
-    work_dir = out_dir / "work"
-    work_dir.mkdir(parents=True, exist_ok=True)
-    sb_p = work_dir / "storyboard.json"
-    cp_p = work_dir / "copy.json"
-    sb_p.write_text(json.dumps(rec["data"]["storyboard"], ensure_ascii=False, indent=2), encoding="utf-8")
-    cp_p.write_text(json.dumps(rec["data"]["copy"], ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"[arena] 已采纳方案 #{a.index}（{rec['model']}），开始走 baicatcha 落盘与双闸门校验...")
-
-    vp = SCRIPT_DIR / "viral_pipeline.py"
-    extra = ["--skip-structure-gate"] if a.skip_structure_gate else []
-    r1 = subprocess.run([sys.executable, str(vp), "storyboard", "--dir", str(out_dir), "--json", str(sb_p)] + extra)
-    if r1.returncode != 0:
-        return r1.returncode
-    r2 = subprocess.run([sys.executable, str(vp), "copy", "--dir", str(out_dir), "--json", str(cp_p), "--platform", a.platform] + extra)
-    return r2.returncode
+    out = Path(a.dir)
+    arena = out / 'arena'
+    if not arena.is_dir():
+        raise ValueError('找不到比稿记录。')
+    with project_lock(arena):
+        rec = resolve(arena, a.index, a.candidate_id)
+        if not rec.get('ok') or not rec.get('data'):
+            raise ValueError('该稿件没有可用正文。')
+        folder = current_batch(arena)
+        plan = read_json(folder / 'plan.json', {})
+        source = (out / 'source.txt').read_text(encoding='utf-8-sig').strip()
+        if plan and hashlib.sha256(source.encode()).hexdigest() != plan['source_hash']:
+            raise ValueError('原始素材已变化，请按新原文重新比稿。')
+        manifest = read_json(out / 'manifest.json', {})
+        cid = rec['candidate_id']
+        if (manifest.get('candidate_id') == cid and manifest.get('copy', {}).get('platform') == a.platform
+                and all((out / name).exists() for name in ('script.md', 'pages.json', 'copy.md'))):
+            print('该稿已采纳，沿用当前可编辑稿。')
+            return 0
+        if not a.skip_structure_gate and rec.get('review', {}).get('verdict') in ('revise', 'pending'):
+            raise ValueError('该稿有待核实的编辑意见，请先查看审稿栏。')
+        if not rec.get('copy_check', {}).get('passed', True):
+            raise ValueError('外部素材存在长段重复，请查看审稿栏。')
+        cache = folder / f'layout_{cid}_{a.platform}.json'
+        if not cache.is_file():
+            board, copy, report = _layout(rec, plan, source, a.platform)
+            write_file(cache, {'board': board, 'copy': copy, 'review': report})
+        bundle = read_json(cache)
+        report = bundle['review']
+        if report['verdict'] == 'revise' and not a.skip_structure_gate:
+            raise ValueError('分镜待核实：' + report['summary'] + json.dumps(report['issues'], ensure_ascii=False))
+        with tempfile.TemporaryDirectory(dir=out.parent, prefix='.story-') as tmp:
+            stage = Path(tmp)
+            write_file(stage / 'source.txt', source)
+            manifest.update(candidate_id=cid, source_type=plan.get('kind', 'external'),
+                            profile=plan.get('profile', '图文故事'), editor_review=report)
+            manifest.pop('schedule', None)
+            write_file(stage / 'manifest.json', manifest)
+            sb = stage / 'work/storyboard.json'
+            cp = stage / 'work/copy.json'
+            write_file(sb, bundle['board'])
+            write_file(cp, bundle['copy'])
+            args = argparse.Namespace(dir=str(stage), json=str(sb), platform=a.platform,
+                                      skip_structure_gate=a.skip_structure_gate, allow_repeat=False)
+            if (out / 'pages.json').is_file():
+                shutil.copyfile(out / 'pages.json', stage / 'pages.json')
+            try:
+                vp.cmd_storyboard(args)
+                args.json = str(cp)
+                vp.cmd_copy(args)
+            except (ValueError, TypeError, KeyError, SystemExit):
+                cache.unlink(missing_ok=True)
+                raise
+            for name in ('storyboard.md', 'script.md'):
+                path = stage / name
+                write_file(path, path.read_text(encoding='utf-8').replace('outputs/' + stage.name, 'outputs/' + out.name))
+            _commit(stage, out)
+        print(f"已采纳第 {a.index} 稿（{rec['model']}），{out.name}/script.md 可编辑。{report['summary']}")
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -528,7 +487,9 @@ def main(argv: list[str] | None = None) -> int:
 
     p = sub.add_parser("run", help="对同一素材并发调用多个模型比稿")
     p.add_argument("--dir", required=True, help="viral_pipeline ingest 创建的产物目录")
-    p.add_argument("--models", default="", help="逗号分隔的模型 ID，留空用默认 4 模型")
+    p.add_argument("--models", default="", help="逗号分隔的模型 ID，留空沿用工作台选择")
+    p.add_argument("--profile", default="")
+    p.add_argument("--kind", choices=list(editor.KINDS))
     p.set_defaults(fn=cmd_run)
 
     p = sub.add_parser("pick", help="采纳第 N 份方案并落盘进 baicatcha 主流程")
@@ -536,10 +497,15 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--index", required=True, type=int, help="采纳方案编号（1 开始）")
     p.add_argument("--platform", default="douyin", choices=["douyin", "xiaohongshu"])
     p.add_argument("--skip-structure-gate", action="store_true")
+    p.add_argument("--candidate-id", default="")
     p.set_defaults(fn=cmd_pick)
 
     a = ap.parse_args(argv)
-    return a.fn(a)
+    try:
+        return a.fn(a)
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError) as error:
+        print(f"ERROR: {error}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":
