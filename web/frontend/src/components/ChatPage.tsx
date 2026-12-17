@@ -1,4 +1,5 @@
 import { useState, useRef, useEffect } from 'react';
+import MaterialCard from './MaterialCard';
 import MessageBubble from './MessageBubble';
 import QuestionCards from './QuestionCards';
 import BrushEntry from './BrushEntry';
@@ -425,7 +426,7 @@ export default function ChatPage({
 
   const isStreaming = !!stream;
   const liveStream = stream as StreamStateWithProgress | undefined;
-  const isEmpty = session.messages.length === 0 && !isStreaming;
+  const isEmpty = !session.material && session.messages.length === 0 && !isStreaming;
 
   useEffect(() => {
     fetch('/api/upload/limits').then((r) => r.json())
@@ -575,6 +576,9 @@ export default function ChatPage({
             <QuestionCards questions={stream!.questions || []} onDone={(qid) => onQuestionAnswered?.(qid)} onClosed={onQuestionClosed} />
           )}
           {session.pendingTurnId && <RunRecovery key={session.pendingTurnId} turnId={session.pendingTurnId} />}
+          {session.material?.url && <MaterialCard key={session.material.url} topic={session.material}
+            hasMessages={Boolean(session.messages.length)} streaming={isStreaming}
+            send={(label, prompt) => onSend(label, [], prompt)} />}
           <div ref={messagesEndRef} />
         </div>
       </div>}

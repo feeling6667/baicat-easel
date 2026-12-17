@@ -53,6 +53,24 @@ def current_batch(arena: Path) -> Path:
     return arena
 
 
+def delivery_status(item: dict) -> str:
+    data = item.get('data') or {}
+    if not item.get('ok') or not data:
+        return 'failed'
+    if (item.get('copy_check') or {}).get('passed') is False:
+        return 'revise'
+    report = item.get('review') or {}
+    if not report and data.get('storyboard') and data.get('copy'):
+        return 'legacy'
+    if not str(data.get('full_story') or '').strip():
+        return 'failed'
+    if report.get('verdict') == 'revise' or any(i.get('severity') == 'block' for i in report.get('issues') or []):
+        return 'revise'
+    if report.get('verdict') == 'pass' and (item.get('copy_check') or {}).get('passed') is True:
+        return 'ready'
+    return 'pending'
+
+
 def candidates(folder: Path) -> list[dict]:
     results = []
     for path in sorted(folder.glob('cand_*.json')):
@@ -63,6 +81,7 @@ def candidates(folder: Path) -> list[dict]:
                 continue
             # 旧稿同号、同模型重写时，文件名和内容共同决定唯一标识。
             item['candidate_id'] = hashlib.sha256(path.name.encode() + raw).hexdigest()[:24]
+            item['delivery_status'] = delivery_status(item)
             results.append(item)
         except (OSError, ValueError):
             continue

@@ -30,10 +30,11 @@ sys.path.insert(0, str(SCRIPT_DIR))
 
 import copy_gate  # noqa: E402
 import story_editor as editor
+import story_review
 import viral_pipeline as vp
 
 PROJECT_ROOT = vp.ROOT
-from arena_store import candidates, current_batch, project_lock, read_json, resolve, write_file
+from arena_store import candidates, current_batch, delivery_status, project_lock, read_json, resolve, write_file
 
 DEFAULT_MODELS = [
     "qwenwork/glm-5.4",
@@ -162,7 +163,7 @@ def _call_model(base: str, key: str, model: str, system_prompt: str, user_prompt
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
         ],
-        "temperature": 0.85,
+        "temperature": 0.15 if system_prompt == story_review.INSTRUCTIONS else 0.85,
         "max_tokens": 16384,
     }
     req = urllib.request.Request(
@@ -220,7 +221,13 @@ def _extract_json(raw: str) -> dict:
         i, j = s.find("{"), s.rfind("}")
         if i != -1 and j > i:
             s = s[i:j + 1]
-    return json.loads(s)
+    try:
+        return json.loads(s)
+    except json.JSONDecodeError as error:
+        # 只修复 JSON 结构中的尾逗号，保留引文原样。
+        if error.pos and s[error.pos:error.pos + 1] in ('}', ']') and s[:error.pos].rstrip().endswith(','):
+            return json.loads(s[:error.pos].rstrip()[:-1] + s[error.pos:])
+        raise
 
 
 def ask(model: str, instruction: str, payload: dict) -> dict:
@@ -230,6 +237,51 @@ def ask(model: str, instruction: str, payload: dict) -> dict:
     if not isinstance(result, dict):
         raise ValueError('模型未返回可读的故事对象。')
     return result
+
+
+def assess_material(source: str, model: str, kind: str) -> dict:
+    parts = story_review.fragments(source)
+    result = ask(model, story_review.INSTRUCTIONS, {
+        '素材类型': editor.KINDS[kind], '原始素材': parts,
+    })
+    story_review.restore_quotes(result, parts)
+    return story_review.validate_report(source, result, model)
+
+
+def review_material(source: str, models: list[str], kind: str, *, expires=None) -> dict:
+    import link_reader
+    source = source.strip()
+    if not source or kind == 'fiction':
+        raise ValueError('请提供需要审核的真实素材正文。')
+    for model in dict.fromkeys(models):
+        try:
+            report = assess_material(source, model, kind)
+            break
+        except Exception as error:
+            print(f'素材审核未完成 {model} ({type(error).__name__})', file=sys.stderr)
+    else:
+        raise ValueError('所选模型未能提交可核对的完整审核，请重试。')
+    review_id = uuid.uuid4().hex
+    report.update(review_id=review_id, source_hash=hashlib.sha256(source.encode()).hexdigest(),
+                  kind=kind, expires=expires or time.time() + link_reader.CACHE_TTL)
+    path = link_reader._cache_path('review:' + review_id)
+    write_file(path, report)
+    os.utime(path, (time.time(), report['expires'] - link_reader.CACHE_TTL))
+    return report
+
+
+def confirmed_review(source: str, kind: str, review_id: str) -> dict:
+    import link_reader
+    path = link_reader._cache_path('review:' + review_id)
+    report = read_json(path, {})
+    if (not review_id or report.get('review_id') != review_id or report.get('kind') != kind
+            or report.get('expires', 0) <= time.time()
+            or report.get('source_hash') != hashlib.sha256(source.strip().encode()).hexdigest()):
+        raise ValueError('审核已失效或原文已变更，请重新审核。')
+    story_review.validate_report(source, report, report['model'])
+    if report['recommendation']['grade'] == '补充原文':
+        raise ValueError('请补充完整原文后再审核。')
+    return report
 
 
 def review(model: str, payload: dict) -> dict:
@@ -247,54 +299,105 @@ def review(model: str, payload: dict) -> dict:
     return report
 
 
-def _run_one(index: int, model: str, reviewer: str, context: dict, direction: dict) -> dict:
+def _draft(model: str, reviewers: list[str], context: dict, direction: dict, revision=None) -> dict:
+    methods = [{'name': m['name'], 'level': m['level'], 'evidence': m['evidence'],
+                'technique': editor.METHODS[m['id']]['technique']} for m in direction['methods']]
+    payload = {**context, '讲述方向': {**direction, 'methods': methods}}
+    if revision:
+        payload['返修意见'] = revision
+    draft = ask(model, editor.WRITER, payload)
+    story = draft.get('full_story')
+    if not isinstance(story, str) or not story.strip():
+        raise ValueError('没有收到完整正文。')
+    additions = draft.get('additions') or []
+    data = {'full_story': story.strip(), 'flavor': direction['name'], 'note': str(draft.get('note') or ''),
+            'additions': [str(x) for x in additions] if isinstance(additions, list) else [str(additions)]}
+    source = context['原始素材']
+    check = copy_gate.check(source, [{'narration': story}], kind=context['kind'])
+    copy_check = {'passed': check['passed'], 'messages': [reason for v in check['violations']
+                                                         for reason in v['violations']]}
+    for reviewer in reviewers:
+        try:
+            report = review(reviewer, {'原始素材': source, '类型': context['类型'],
+                                       '正文': story, '自述新增': additions})
+            break
+        except Exception as error:
+            report = {'model': reviewer, 'verdict': 'pending', 'issues': [],
+                      'summary': '编辑未完成，待复核。' + str(error)[:160]}
+    if context['kind'] != 'fiction':
+        evidence = editor.compact(source)
+        for quote in re.findall(r'(?:说|问|答|喊|告诉我)[我他她们了句道过着]*[：:，,]?\s*“([^”]+)”', story):
+            if editor.compact(quote) not in evidence:
+                report['issues'].append({'severity': 'block', 'where': '直接引语', 'quote': quote,
+                                         'problem': '原文无法核对这句完整对白。', 'suggestion': '按原意用旁白转述。'})
+                report['verdict'] = 'revise'
+                report['summary'] = '有直接引语无法在原文逐字核对，需核实或改为转述。'
+    return {'ok': True, 'data': data, 'copy_check': copy_check, 'review': report, 'reviewer': report['model']}
+
+
+def _run_one(index: int, model: str, reviewers: list[str], context: dict, direction: dict) -> dict:
     start = time.monotonic()
-    item = {'index': index, 'model': model, 'reviewer': reviewer, 'ok': False,
+    item = {'index': index, 'model': model, 'reviewer': reviewers[0], 'ok': False,
             'direction': direction, 'assigned_tag': direction['name']}
     try:
-        draft = ask(model, editor.WRITER, {**context, '讲述方向': direction})
-        story = draft.get('full_story')
-        if not isinstance(story, str) or not story.strip():
-            raise ValueError('没有收到完整正文。')
-        additions = draft.get('additions') or []
-        item['data'] = {'full_story': story.strip(), 'flavor': direction['name'],
-                        'note': str(draft.get('note') or ''),
-                        'additions': [str(x) for x in additions] if isinstance(additions, list) else [str(additions)]}
-        source = context['原始素材']
-        check = copy_gate.check(source, [{'narration': story}], kind=context['kind'])
-        item['copy_check'] = {'passed': check['passed'], 'messages': [reason for v in check['violations']
-                                                                     for reason in v['violations']]}
-        item['ok'] = True
-        try:
-            item['review'] = review(reviewer, {'原始素材': source, '类型': context['类型'],
-                                               '正文': story, '自述新增': additions})
-        except Exception as error:
-            item['review'] = {'model': reviewer, 'verdict': 'pending', 'issues': [],
-                              'summary': '编辑未完成，待复核。' + str(error)[:160]}
+        item.update(_draft(model, reviewers, context, direction))
+        if delivery_status(item) == 'revise':
+            revision = {'初稿': item['data']['full_story'], '审稿': item['review'],
+                        '重复检查': item['copy_check']['messages']}
+            order = sorted(reviewers, key=lambda name: name != item['reviewer'])
+            try:
+                revised = _draft(model, order, context, direction, revision)
+                if revised['data']['full_story'] == revision['初稿']:
+                    raise ValueError('返修未改动正文。')
+                item.update(revised, first_draft=revision)
+            except Exception as error:
+                item['revision_error'] = str(error)[:160]
     except Exception as exc:
         item['error'] = str(exc)[:360]
     item['elapsed_s'] = round(time.monotonic() - start, 1)
+    item['delivery_status'] = delivery_status(item)
     return item
 
 
+STATUS_LABELS = {'ready': '审稿通过', 'revise': '待修改', 'pending': '审稿未完成', 'failed': '未出稿', 'legacy': '历史稿'}
+
+
 def _comparison(folder: Path, plan: dict) -> str:
-    lines = ['# 故事比稿', '', '原文重点：' + str(plan['focus']), '']
+    rows = candidates(folder)
+    ready = [row for row in rows if row['delivery_status'] == 'ready']
+    result = f'本轮通过 {len(ready)} 篇。' if ready else '本轮零篇通过，暂停选稿。'
+    lines = ['# 故事比稿', '', result, '']
     for match in plan['matches']:
-        lines.append(f"- {match['name']} · {match['use']}（{' / '.join(match['evidence'])}）")
+        lines.append(f"- {match['name']}（{' / '.join(match['evidence'])}）")
     if not plan['matches']:
         lines.append('自由讲述，按原事展开。')
-    for row in candidates(folder):
+    for row in ready:
         lines.extend(['', f"## 第 {row['index']} 稿 · {row['model']} · {row['assigned_tag']}",
                       '', '稿件 ID ' + row['candidate_id'], ''])
-        if not row['ok']:
-            lines.append(row['error'])
-            continue
         data = row['data']
-        lines.extend([data['full_story'], '', '新增：' + ('、'.join(data['additions']) or '未申报新增'),
+        lines.extend([data['full_story'], '', '取舍：' + data['note'], '新增：' + ('、'.join(data['additions']) or '未申报新增'),
                       '编辑：' + row['review']['summary'], *row['copy_check']['messages']])
         for issue in row['review']['issues']:
             lines.append('- ' + ' · '.join(str(issue.get(k, '')) for k in ('where', 'quote', 'problem', 'suggestion')))
+    if len(ready) < len(rows):
+        lines.extend(['', '## 未进入选稿', ''])
+        for row in rows:
+            if row['delivery_status'] == 'ready':
+                continue
+            reasons = [row.get('error'), row.get('revision_error'), row.get('review', {}).get('summary'),
+                       *row.get('copy_check', {}).get('messages', [])]
+            lines.append(f"- 第 {row['index']} 稿 · {row['model']} · {STATUS_LABELS[row['delivery_status']]} · "
+                         + ' '.join(filter(None, reasons)))
     return '\n'.join(lines) + '\n'
+
+
+def cmd_review(a) -> int:
+    out = Path(a.dir)
+    source = (out / 'source.txt').read_text(encoding='utf-8-sig').strip()
+    kind = read_json(out / 'manifest.json', {}).get('source_type') or 'external'
+    report = review_material(source, _load_configured_models(), kind)
+    print(json.dumps(report, ensure_ascii=False))
+    return 0
 
 
 def cmd_run(a) -> int:
@@ -311,10 +414,18 @@ def cmd_run(a) -> int:
         profile = a.profile or meta.get('profile') or manifest.get('profile') or '图文故事'
         kind = a.kind or meta.get('source_type') or manifest.get('source_type') or 'external'
         note = meta.get('note', '')
-        profile_text = editor.load_profile(PROJECT_ROOT, profile)
+        profile_text = editor.load_profile(PROJECT_ROOT, profile, story_only=True)
         if kind != 'fiction' and (len(editor.compact(re.sub(r'#\S+', '', source))) < 5
                                   or source.startswith(('http://', 'https://')) and ' ' not in source and '\n' not in source):
             raise ValueError('素材缺少具体事件，请补充正文。')
+        if kind != 'fiction':
+            review_id = getattr(a, 'review_id', '')
+            if not review_id:
+                report = review_material(source, models, kind)
+                print(json.dumps(report, ensure_ascii=False))
+                print('素材审核完成，等待用户决定。' if report['recommendation']['grade'] != '补充原文' else '请先补充完整原文。')
+                return 2
+            confirmed_review(source, kind, review_id)
         planner_input = {'原始素材': source, '类型': editor.KINDS[kind], '备注': note,
                          '写法库': {k: v['fit'] for k, v in editor.METHODS.items()}}
         for model in models:
@@ -333,26 +444,31 @@ def cmd_run(a) -> int:
         write_file(arena / 'meta.json', {**meta, 'models': models, 'profile': profile, 'source_type': kind})
         write_file(arena / 'current.json', {'batch': batch})
         context = {'原始素材': source, '类型': editor.KINDS[kind], 'kind': kind, '编辑备注': note,
-                   '画像': profile_text, '原文依据': plan['facts'], '情绪': plan['focus'], '未知': plan['unknowns'],
+                   '画像': profile_text,
                    '相关语感与改稿记录': editor.related_samples(PROJECT_ROOT, profile, source)}
         options = editor.directions(plan, len(models))
         # 讲法随素材配对，轮换作者，模型排序不决定写法。
         random.SystemRandom().shuffle(options)
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(models)) as pool:
-            jobs = [pool.submit(_run_one, idx, model, models[idx % len(models)], context, direction)
-                    for idx, (model, direction) in enumerate(zip(models, options), 1)]
+            jobs = []
+            for idx, (model, direction) in enumerate(zip(models, options), 1):
+                reviewers = (models[idx:] + models[:idx - 1])[:2] or [model]
+                jobs.append(pool.submit(_run_one, idx, model, reviewers, context, direction))
             for task in concurrent.futures.as_completed(jobs):
                 row = task.result()
                 write_file(folder / f"cand_{row['index']}_{uuid.uuid4().hex}.json", row)
-                print(f"第 {row['index']} 稿 {row['model']} · {row['assigned_tag']} · {row.get('error', '完成')}")
+                print(f"第 {row['index']} 稿 {row['model']} · {row['assigned_tag']} · {STATUS_LABELS[row['delivery_status']]}")
         rows = candidates(folder)
-        summary = [{k: value for k, value in row.items() if k != 'data'} for row in rows]
+        summary = [{k: value for k, value in row.items() if k not in ('data', 'first_draft')} for row in rows]
         compare = _comparison(folder, plan)
         for target in (folder, arena):
             write_file(target / 'summary.json', summary)
             write_file(target / 'compare.md', compare)
         print(arena / 'compare.md')
-        return 0 if any(row['ok'] for row in rows) else 1
+        if not any(row['delivery_status'] == 'ready' for row in rows):
+            print('本轮零篇通过，暂停选稿。请查看 compare.md 中的具体原因。')
+            return 1
+        return 0
 
 
 def cmd_models(_a) -> int:
@@ -416,6 +532,34 @@ def _commit(stage: Path, out: Path):
         raise
 
 
+def _save_current_draft(out: Path, manifest: dict) -> None:
+    cid = manifest.get('candidate_id', '')
+    platform = (manifest.get('copy') or {}).get('platform')
+    if not re.fullmatch(r'[a-f0-9]{24}', cid) or platform not in vp.PLATFORMS:
+        return
+
+    # 切换前收下尚未点过「同步」的编辑。每份稿件的工作稿和模型初稿分开保存。
+    vp._sync_editable_script(out)
+    board = read_json(out / 'work/storyboard.json', {})
+    pages = read_json(out / 'pages.json', {})
+    copy = read_json(out / 'work/copy.json', {})
+    if pages.get('pages'):
+        board['pages'] = pages['pages']
+    if not board.get('pages'):
+        raise ValueError('当前分镜无法读取，请先检查当前稿件。')
+    markdown = out / 'copy.md'
+    if markdown.is_file():
+        from phone_douyin_draft import parse_copy_markdown
+
+        title, body, tags = parse_copy_markdown(markdown.read_text(encoding='utf-8-sig'))
+        if not title or not body:
+            raise ValueError('当前配文缺少标题或正文，请先检查 copy.md。')
+        copy.update(title=title, body=body, tags=tags)
+    report = manifest.get('editor_review') or {'verdict': 'legacy', 'summary': '已保存的工作稿。'}
+    write_file(out / 'arena' / 'drafts' / cid / f'{platform}.json',
+               {'board': board, 'copy': copy, 'review': report})
+
+
 def cmd_pick(a) -> int:
     out = Path(a.dir)
     arena = out / 'arena'
@@ -436,23 +580,28 @@ def cmd_pick(a) -> int:
                 and all((out / name).exists() for name in ('script.md', 'pages.json', 'copy.md'))):
             print('该稿已采纳，沿用当前可编辑稿。')
             return 0
-        if not a.skip_structure_gate and rec.get('review', {}).get('verdict') in ('revise', 'pending'):
+        if not a.skip_structure_gate and rec['delivery_status'] not in ('ready', 'legacy'):
             raise ValueError('该稿有待核实的编辑意见，请先查看审稿栏。')
         if not rec.get('copy_check', {}).get('passed', True):
             raise ValueError('外部素材存在长段重复，请查看审稿栏。')
         cache = folder / f'layout_{cid}_{a.platform}.json'
-        if not cache.is_file():
+        draft = arena / 'drafts' / cid / f'{a.platform}.json'
+        if not draft.is_file() and not cache.is_file():
             board, copy, report = _layout(rec, plan, source, a.platform)
             write_file(cache, {'board': board, 'copy': copy, 'review': report})
-        bundle = read_json(cache)
+        bundle = read_json(draft if draft.is_file() else cache)
         report = bundle['review']
         if report['verdict'] == 'revise' and not a.skip_structure_gate:
             raise ValueError('分镜待核实：' + report['summary'] + json.dumps(report['issues'], ensure_ascii=False))
+        _save_current_draft(out, manifest)
+        manifest = read_json(out / 'manifest.json', {})
         with tempfile.TemporaryDirectory(dir=out.parent, prefix='.story-') as tmp:
             stage = Path(tmp)
             write_file(stage / 'source.txt', source)
-            manifest.update(candidate_id=cid, source_type=plan.get('kind', 'external'),
-                            profile=plan.get('profile', '图文故事'), editor_review=report)
+            manifest.update(candidate_id=cid, source_type=plan.get('kind') or manifest.get('source_type', 'external'),
+                            profile=plan.get('profile') or manifest.get('profile', '图文故事'), editor_review=report)
+            for key in ('images', 'image_review', 'image_models'):
+                manifest.pop(key, None)
             manifest.pop('schedule', None)
             write_file(stage / 'manifest.json', manifest)
             sb = stage / 'work/storyboard.json'
@@ -468,7 +617,8 @@ def cmd_pick(a) -> int:
                 args.json = str(cp)
                 vp.cmd_copy(args)
             except (ValueError, TypeError, KeyError, SystemExit):
-                cache.unlink(missing_ok=True)
+                if not draft.is_file():
+                    cache.unlink(missing_ok=True)
                 raise
             for name in ('storyboard.md', 'script.md'):
                 path = stage / name
@@ -485,11 +635,16 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("models", help="列出本机 Magpie 当前在线模型")
     p.set_defaults(fn=cmd_models)
 
+    p = sub.add_parser('review', help='仅审核原文创作价值，等用户确认')
+    p.add_argument('--dir', required=True)
+    p.set_defaults(fn=cmd_review)
+
     p = sub.add_parser("run", help="对同一素材并发调用多个模型比稿")
     p.add_argument("--dir", required=True, help="viral_pipeline ingest 创建的产物目录")
     p.add_argument("--models", default="", help="逗号分隔的模型 ID，留空沿用工作台选择")
     p.add_argument("--profile", default="")
     p.add_argument("--kind", choices=list(editor.KINDS))
+    p.add_argument('--review-id', default='', help='用户读完审核后确认使用的报告 ID')
     p.set_defaults(fn=cmd_run)
 
     p = sub.add_parser("pick", help="采纳第 N 份方案并落盘进 baicatcha 主流程")

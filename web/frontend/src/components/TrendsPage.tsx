@@ -7,7 +7,7 @@ import TrendSourcesDialog from './TrendSourcesDialog';
 import ContentPanel from './ContentPanel';
 
 interface TrendsPageProps {
-  // 一键做成内容 → 跳 chat；这里只有标题，传字符串
+  // 查看与审核原文 → 跳 chat；这里只有标题，传字符串
   onUseTopic: (topic: TopicRef | string) => void;
 }
 
@@ -116,7 +116,7 @@ function TrendsPanel({ onUseTopic }: TrendsPageProps) {
         <div>
           <h1 className="page-title"><IconFire size={22} /> 热点雷达</h1>
           <p className="page-subtitle">
-            {resonance ? '从各平台和自定义来源筛选有共鸣的选题，一键做成内容。' : '汇集平台热搜与自定义数据源，挑选题，一键做成内容。'}
+            {resonance ? '从各平台和自定义来源筛选有共鸣的选题，查看与审核原文。' : '汇集平台热搜与自定义数据源，挑选题，查看与审核原文。'}
             {updated > 0 && <span style={{ color: 'var(--text-tertiary)' }}> · {new Date(updated * 1000).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })} 查询</span>}
           </p>
         </div>
@@ -189,7 +189,7 @@ function TrendsPanel({ onUseTopic }: TrendsPageProps) {
                       onClick={() => save(`${g.platform}:${it.id}`, it.title, it.label || g.label, it.url)}>
                       {saved.has(`${g.platform}:${it.id}`) ? <IconCheck size={14} /> : <IconBookmark size={14} />}
                     </button>
-                    <button className="trend-use" title="做成内容" aria-label={`做成内容：${it.title}`}
+                    <button className="trend-use" title="查看与审核原文" aria-label={`查看与审核原文：${it.title}`}
                       onClick={() => onUseTopic({ title: it.title, url: it.url, source: it.label || g.label })}><IconChat size={14} /></button>
                   </div>
                 </div>

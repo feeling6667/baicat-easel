@@ -36,6 +36,7 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -45,14 +46,16 @@ for _stream in (sys.stdout, sys.stderr):
     except Exception:
         pass
 
-ROOT = Path(__file__).resolve().parents[3]
+if __package__:
+    from .output_paths import PROJECT_ROOT as ROOT
+else:
+    from output_paths import PROJECT_ROOT as ROOT
 SHARED = ROOT / "skills" / "shared" / "scripts"
 ASR = SHARED / "asr.py"
 ENV_FILE = ROOT / ".env"
 CACHE_DIR = ROOT / "outputs" / "_linkcache"
 
 CACHE_TTL = 7 * 24 * 3600
-MAX_TEXT_CHARS = 8000
 MAX_ASR_SECONDS = 600          # 超过 10 分钟的视频不做转写，只给简介（CPU 转写太慢）
 MAX_DOWNLOAD_BYTES = 120 * 1024 * 1024
 
@@ -116,8 +119,32 @@ def _short(text: str, limit: int = 120) -> str:
 
 
 # ── 缓存 ──────────────────────────────────────────────────
+def _reddit_id(url: str) -> str:
+    host = _host(url)
+    if host == "reddit.com" or host.endswith(".reddit.com"):
+        match = re.search(r"/comments/([a-z0-9]+)(?:/|$)", urllib.parse.urlsplit(url).path, re.I)
+        if match:
+            return match[1].lower()
+    return ""
+
+
 def _cache_path(url: str) -> Path:
-    return CACHE_DIR / (hashlib.sha1(url.encode("utf-8")).hexdigest() + ".json")
+    post = _reddit_id(url)
+    key = "reddit:" + post if post else url
+    return CACHE_DIR / (hashlib.sha1(key.encode("utf-8")).hexdigest() + ".json")
+
+
+def purge_cache() -> None:
+    if not CACHE_DIR.is_dir():
+        return
+    for path in CACHE_DIR.iterdir():
+        if not re.fullmatch(r"[0-9a-f]{40}\.json", path.name) or path.is_symlink():
+            continue
+        try:
+            if time.time() - path.stat().st_mtime >= CACHE_TTL:
+                path.unlink(missing_ok=True)
+        except OSError:
+            continue
 
 
 def extract_url(raw: str) -> str:
@@ -143,10 +170,12 @@ def _load_cache(
         return None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
+        if not isinstance(data, dict) or time.time() - float(data.get("created") or 0) >= CACHE_TTL:
+            return None
+    except (OSError, ValueError, TypeError):
         return None
-    if not isinstance(data, dict) or time.time() - float(data.get("created") or 0) > CACHE_TTL:
-        return None
+    if data.get("kind") == "article" and not data.get("article_source"):
+        return None  # 旧网页缓存可能已被截断
     if data.get("cli_auth_required") and not data.get("transcript"):
         return None
     # 图文正文和视频口播都可以复用，残缺的图文下次重新识别。
@@ -174,15 +203,18 @@ def _load_cache(
 def _save_cache(url: str, data: dict) -> None:
     if not data.get("ok"):
         return
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    payload = {k: v for k, v in data.items() if k not in ("video_file", "video_bytes")}
+    payload["created"] = time.time()
+    fd, name = tempfile.mkstemp(dir=CACHE_DIR, suffix=".tmp")
+    tmp = Path(name)
     try:
-        CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        payload = {k: v for k, v in data.items() if k not in ("video_file", "video_bytes")}
-        payload["created"] = int(time.time())
-        tmp = _cache_path(url).with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(payload, stream, ensure_ascii=False)
         tmp.replace(_cache_path(url))
-    except Exception:
-        pass  # 缓存失败不影响本次结果
+    finally:
+        tmp.unlink(missing_ok=True)
+    data["created"] = payload["created"]
 
 
 # ── 抖音 ──────────────────────────────────────────────────
@@ -743,7 +775,7 @@ def _decode(raw: bytes, headers: dict) -> str:
 def _read_article(url: str) -> dict:
     out: dict = {"ok": False, "kind": "article", "url": url, "warnings": []}
     try:
-        raw, headers = _get(url, timeout=45)
+        raw, headers = _get(url, timeout=20, retries=1)
     except Exception as exc:  # noqa: BLE001
         out["error"] = f"抓取失败：{_short(exc, 160)}"
         return out
@@ -756,26 +788,27 @@ def _read_article(url: str) -> dict:
         title = " ".join((doc.xpath("//title/text()") or [""])[0].split())
         for bad in doc.xpath("//script|//style|//noscript|//nav|//footer|//header|//aside|//form|//svg"):
             bad.drop_tree()
-        roots = doc.xpath("//article") or doc.xpath("//main") or [doc.body if doc.body is not None else doc]
+        if _reddit_id(url):
+            roots = doc.xpath('//shreddit-post//*[@slot="text-body"] | //*[@id="siteTable"]//*[contains(concat(" ",normalize-space(@class)," ")," usertext-body ")]')
+        else:
+            roots = (doc.xpath('//*[@id="js_content" or @itemprop="articleBody"]')
+                     or doc.xpath("//article") or doc.xpath("//main")
+                     or doc.xpath('//body[count(.//p) >= 2]'))
+        if not roots:
+            out["error"] = "没有找到独立的正文区域，请打开原链接并粘贴全文。"
+            return out
         root = roots[0]
-        blocks: list[str] = []
-        for el in root.iter():
-            if not isinstance(el.tag, str) or el.tag not in (
-                    "p", "h1", "h2", "h3", "h4", "li", "blockquote"):
-                continue
-            piece = " ".join((el.text_content() or "").split())
-            if len(piece) >= 8 and piece not in blocks:
-                blocks.append(piece)
-        text = "\n".join(blocks)
-        if len(text) < 200:
-            text = " ".join((root.text_content() or "").split())
-    except Exception as exc:  # noqa: BLE001
-        out["warnings"].append(f"正文解析降级：{_short(exc, 100)}")
-        text = " ".join(re.sub(r"<[^>]+>", " ", html).split())
-    text = text.strip()
-    if len(text) > MAX_TEXT_CHARS:
-        text = text[:MAX_TEXT_CHARS] + "…"
-        out["warnings"].append(f"正文超长，截断到 {MAX_TEXT_CHARS} 字")
+        for el in root.iterdescendants():
+            if el.tag in ("p", "div", "li", "section", "br", "h1", "h2", "h3", "blockquote"):
+                el.tail = "\n" + (el.tail or "")
+        text = "\n".join(line.strip() for line in root.text_content().splitlines() if line.strip())
+    except Exception as exc:
+        out["error"] = f"正文解析失败：{_short(exc, 100)}"
+        return out
+    if text in {"[removed]", "[deleted]", title} or re.search(
+            r"^(?:please log in to continue|sign in to continue|登录后查看全文|访问验证|安全验证)", text, re.I):
+        text = ""
+    out["article_source"] = "web"
     out.update({"ok": bool(text), "title": _short(title, 80) or _host(url),
                 "text": text, "chars": len(text)})
     if not text:
@@ -840,11 +873,17 @@ def read_link(
         result = _read_article(url)
 
     result["url"] = url
-    if (not result.get('page_texts') and not result.get('transcript')
-            and isinstance(result.get('text'), str) and len(result['text']) > MAX_TEXT_CHARS):
-        result["text"] = result["text"][:MAX_TEXT_CHARS] + "…"
+    # 网络请求期间可能已在另一窗口手动补齐原文，以人工保存的版本为准。
+    if not refresh and not save_video_to:
+        current = _load_cache(url, False, want_stats=False)
+        if current and current.get("article_source") == "manual":
+            return current
     result["chars"] = len(result.get("text") or "")
-    _save_cache(url, result)
+    try:
+        if not result.get("incomplete"):
+            _save_cache(url, result)
+    except OSError:
+        result.setdefault("warnings", []).append("读取成功，但本地缓存写入失败")
     return result
 
 

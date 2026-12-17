@@ -4,6 +4,7 @@ import {
   saveArenaConfig,
   fetchArenaHistory,
   runArena,
+  reviewMaterial,
   fetchArenaStatus,
   pickArenaCandidate,
   fetchIdeas,
@@ -11,11 +12,14 @@ import {
 } from '../lib/api';
 import type {
   StorySource,
+  MaterialReview,
   ArenaModelOption,
   ArenaHistoryItem,
   ArenaStatusResp,
   ArenaCandidate,
 } from '../lib/api';
+
+import StoryReview from './StoryReview';
 
 type SimpleIdea = { id: string; title: string; source_url?: string; url?: string; note?: string };
 
@@ -26,25 +30,16 @@ function extractIdeaUrl(it: SimpleIdea): string {
   return m ? m[0] : '';
 }
 
-export interface ArenaLaunchPayload {
-  nonce: number;
-  note?: string;
-  text: string;
-  url?: string;
-}
-
 interface ArenaPageProps {
   onSendToChat: (prompt: string) => void;
   onOpenOutput: (relPath: string) => void;
-  launchPayload?: ArenaLaunchPayload | null;
   embedded?: boolean;
   profile?: string;
-  onLaunchConsumed?: () => void;
 }
 
 type CardTab = 'story' | 'pages' | 'copy' | 'review';
 
-export default function ArenaPage({ onSendToChat, onOpenOutput, launchPayload, embedded, profile, onLaunchConsumed }: ArenaPageProps) {
+export default function ArenaPage({ onSendToChat, onOpenOutput, embedded, profile }: ArenaPageProps) {
   const [selected, setSelected] = useState<string[]>([]);
   const [available, setAvailable] = useState<ArenaModelOption[]>([]);
   const [magpieErr, setMagpieErr] = useState<string | null>(null);
@@ -66,6 +61,8 @@ export default function ArenaPage({ onSendToChat, onOpenOutput, launchPayload, e
   const [history, setHistory] = useState<ArenaHistoryItem[]>([]);
   const [activeDir, setActiveDir] = useState('');
   const [status, setStatus] = useState<ArenaStatusResp | null>(null);
+  const [review, setReview] = useState<MaterialReview>();
+  const needsReview = sourceType !== 'fiction' && !review;
   const [starting, setStarting] = useState(false);
   const [runErr, setRunErr] = useState('');
 
@@ -74,12 +71,11 @@ export default function ArenaPage({ onSendToChat, onOpenOutput, launchPayload, e
   const [pickResult, setPickResult] = useState<{ idx: string; ok: boolean; msg: string; dir: string } | null>(null);
 
   const pollTimer = useRef<number | null>(null);
-  const lastNonce = useRef<number>(0);
 
   const loadConfig = async (): Promise<string[]> => {
     try {
       const res = await fetchArenaConfig();
-      if (!res.story_editor) {
+      if (!res.story_editor || !res.reviewed_candidates || !res.story_review) {
         setNeedsRestart(true);
         return [];
       }
@@ -108,43 +104,12 @@ export default function ArenaPage({ onSendToChat, onOpenOutput, launchPayload, e
   };
 
   useEffect(() => {
-    if (!launchPayload) void loadConfig();
-    void loadHistory(!launchPayload);
+    void loadConfig();
+    void loadHistory(true);
     fetchIdeas()
       .then((list) => setIdeas(list || []))
       .catch(() => {});
   }, []);
-
-  // 从选题库卡片点击「并发赛马」时自动带入素材并开跑
-  useEffect(() => {
-    if (!launchPayload || launchPayload.nonce === lastNonce.current) return;
-    lastNonce.current = launchPayload.nonce;
-    onLaunchConsumed?.();
-    setSourceType('external');
-    setSourceText(launchPayload.text);
-    setSourceUrl(launchPayload.url || '');
-    setFromIdea(true);
-    setNote(launchPayload.note || '');
-    setSelectedIdeaTitle(launchPayload.text.slice(0, 36));
-    setRunErr('');
-    setPickResult(null);
-    setStarting(true);
-    void (async () => {
-      try {
-        const models = selected.length > 0 ? selected : await loadConfig();
-        if (!models.length) throw new Error('请先勾选至少一个模型');
-        const res = await runArena(launchPayload.text, models, launchPayload.url, {
-          from_idea: true, profile: profile || '图文故事', source_type: 'external', note: launchPayload.note || '',
-        });
-        setActiveDir(res.dir_name);
-        void loadHistory(false);
-      } catch (e) {
-        setRunErr(e instanceof Error ? e.message : String(e));
-      } finally {
-        setStarting(false);
-      }
-    })();
-  }, [launchPayload]);
 
   useEffect(() => {
     if (pollTimer.current) {
@@ -160,7 +125,7 @@ export default function ArenaPage({ onSendToChat, onOpenOutput, launchPayload, e
       try {
         const s = await fetchArenaStatus(activeDir);
         if (cancelled) return;
-        if (s.candidates.some(candidate => !candidate.candidate_id)) {
+        if (s.candidates.some(candidate => !candidate.candidate_id || !candidate.delivery_status)) {
           setNeedsRestart(true);
           if (pollTimer.current) window.clearInterval(pollTimer.current);
           return;
@@ -224,7 +189,7 @@ export default function ArenaPage({ onSendToChat, onOpenOutput, launchPayload, e
     try {
       const res = await saveArenaConfig(selected);
       setSelected(res.selected);
-      setCfgNotice(`已保存 ${res.selected.length} 个默认参赛模型（选题库点「做内容」也会自动用这套阵容）`);
+      setCfgNotice(`已保存 ${res.selected.length} 个默认参赛模型（审核后确认创作时使用这套阵容）`);
     } catch (e) {
       setCfgNotice(`保存失败：${e instanceof Error ? e.message : String(e)}`);
     } finally {
@@ -246,10 +211,13 @@ export default function ArenaPage({ onSendToChat, onOpenOutput, launchPayload, e
     setPickResult(null);
     setStarting(true);
     try {
-      // 顺手记住当前选中的模型，避免下次打开忘掉
+      if (needsReview) {
+        setReview(await reviewMaterial({ text: txt, models: selected, source_url: sourceUrl, source_type: sourceType, from_idea: fromIdea }));
+        return;
+      }
       await saveArenaConfig(selected).catch(() => {});
       const res = await runArena(txt, selected, sourceUrl, {
-        profile: profile || '图文故事', note, source_type: sourceType, from_idea: fromIdea,
+        review_id: review?.review_id, profile: profile || '图文故事', note, source_type: sourceType, from_idea: fromIdea,
       });
       setActiveDir(res.dir_name);
       setStatus({
@@ -322,15 +290,17 @@ export default function ArenaPage({ onSendToChat, onOpenOutput, launchPayload, e
     transition: 'all 0.15s',
   });
 
+  const passed = status?.candidates.filter(c => c.delivery_status === 'ready') ?? [];
   const renderCandidateCard = (c: ArenaCandidate) => {
     const id = c.candidate_id;
-    const tab = cardTabs[id] || 'story';
+    const pending = c.delivery_status === 'pending';
+    const reviewNeeded = c.delivery_status === 'revise';
+    const blocked = pending || reviewNeeded;
+    const tab = cardTabs[id] || (blocked && c.review ? 'review' : 'story');
     const g = c.gates;
     const d = c.data;
     const pages = d?.storyboard?.pages || [];
     const copy = d?.copy;
-    const pending = c.review?.verdict === 'pending';
-    const reviewNeeded = c.review?.verdict === 'revise' || c.copy_check?.passed === false;
     const tabs: [CardTab, string][] = [['story', '整篇故事']];
     if (c.review || c.layout_review || g) tabs.push(['review', '编辑意见']);
     if (pages.length) tabs.push(['pages', '分镜 (' + pages.length + '页)']);
@@ -358,10 +328,10 @@ export default function ArenaPage({ onSendToChat, onOpenOutput, launchPayload, e
             </div>
           </div>
           {c.ok && <span style={{ fontSize: 12, color: pending || reviewNeeded ? 'var(--text)' : 'var(--text-secondary)' }}>
-            {c.picked ? '已采纳' : !c.review ? '历史稿' : pending ? '审稿未完成' : reviewNeeded ? '建议核对' : '已审阅'}
+            {c.picked ? '已采纳' : pending ? '审稿未完成' : reviewNeeded ? '待修改' : c.delivery_status === 'legacy' ? '历史稿' : c.revised ? '返修后通过' : '审稿通过'}
           </span>}
         </div>
-        {!c.ok ? (
+        {c.delivery_status === 'failed' ? (
           <div style={{ fontSize: 12, color: '#b91c1c', whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
             {c.error || '调用失败'}
           </div>
@@ -397,6 +367,7 @@ export default function ArenaPage({ onSendToChat, onOpenOutput, launchPayload, e
                   {d?.note && <p>{d.note}</p>}
                   {d?.additions && <p>新增细节 · {d.additions.join('、') || '作者未申报新增'}</p>}
                   {c.review && <p>{c.review.model} 审阅 · {c.review.summary}</p>}
+                  {c.revision_error && <p>返修未完成 · {c.revision_error}</p>}
                   {c.review?.issues.map((issue, i) => (
                     <p key={i}>{issue.where} 「{issue.quote}」{issue.problem} {issue.suggestion}</p>
                   ))}
@@ -451,14 +422,15 @@ export default function ArenaPage({ onSendToChat, onOpenOutput, launchPayload, e
               <button
                 type="button"
                 className="btn btn-primary"
-                disabled={pickingIdx !== null || Boolean(status?.running) || c.picked}
+                disabled={pickingIdx !== null || Boolean(status?.running) || c.picked || blocked}
                 onClick={() => void handlePick(c)}
                 style={{ fontSize: 12, padding: '6px 12px' }}
               >
-                {pickingIdx === id ? '分镜与审稿中…' : c.picked ? '已采纳' : pages.length ? '采纳此稿' : '采纳并生成分镜'}
+                {pickingIdx === id ? '分镜与审稿中…' : c.picked ? '已采纳' : blocked ? '暂未通过' : pages.length ? '采纳此稿' : '采纳并生成分镜'}
               </button>
-              {pickResult && pickResult.idx === id && !pickResult.ok && c.copy_check?.passed !== false
-                && /有待核实的编辑意见|分镜待核实|分镜检查/.test(pickResult.msg) && (
+              {c.copy_check?.passed !== false && !c.picked && !status?.running && (
+                (blocked && tab === 'review') || (pickResult && pickResult.idx === id && !pickResult.ok
+                && /有待核实的编辑意见|分镜待核实|分镜检查/.test(pickResult.msg))) && (
                 <button
                   type="button"
                   className="btn"
@@ -466,7 +438,7 @@ export default function ArenaPage({ onSendToChat, onOpenOutput, launchPayload, e
                   onClick={() => void handlePick(c, true)}
                   style={{ fontSize: 12, padding: '6px 10px' }}
                 >
-                  已核对，保留此稿
+                  已人工核对，保留并生成分镜
                 </button>
               )}
               {(c.picked || (pickResult && pickResult.idx === id && pickResult.ok)) && (
@@ -534,7 +506,7 @@ export default function ArenaPage({ onSendToChat, onOpenOutput, launchPayload, e
         <div>
           {!embedded && <h2 style={{ margin: 0, fontSize: 20 }}>多模型赛马比稿</h2>}
           <div style={{ fontSize: 13, color: 'var(--text-secondary, #666)', marginTop: embedded ? 0 : 4 }}>
-            先比较完整故事和编辑意见，采纳后生成分镜与配文。
+            先审核原文，确认后比稿，采纳后生成分镜与配文。
           </div>
         </div>
         <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
@@ -674,10 +646,11 @@ export default function ArenaPage({ onSendToChat, onOpenOutput, launchPayload, e
           </div>
           {ideas.length > 0 && (
             <select
-              value=""
+              value="" disabled={starting}
               onChange={(e) => {
                 const it = ideas.find((x) => x.id === e.target.value);
                 if (it) {
+                  setReview(undefined);
                   setSourceType('external');
                   setSourceText(it.title);
                   setFromIdea(true);
@@ -703,7 +676,10 @@ export default function ArenaPage({ onSendToChat, onOpenOutput, launchPayload, e
         </div>
         <label style={{ display: 'flex', gap: 8, alignItems: 'center', margin: '8px 0 12px', fontSize: 13 }}>
           素材类型
-          <select value={sourceType} onChange={e => setSourceType(e.target.value as StorySource)}>
+          <select value={sourceType} disabled={starting} onChange={e => {
+            setReview(undefined);
+            setSourceType(e.target.value as StorySource);
+          }}>
             <option value="external">外部素材改编</option>
             <option value="own">本人原稿</option>
             <option value="submission">授权投稿</option>
@@ -713,8 +689,9 @@ export default function ArenaPage({ onSendToChat, onOpenOutput, launchPayload, e
         </label>
         <textarea
           rows={4}
-          value={sourceText}
+          value={sourceText} disabled={starting}
           onChange={(e) => {
+            setReview(undefined);
             setSourceText(e.target.value);
             setSelectedIdeaTitle('');
             setFromIdea(false);
@@ -732,20 +709,24 @@ export default function ArenaPage({ onSendToChat, onOpenOutput, launchPayload, e
           编辑备注
           <input value={note} onChange={e => setNote(e.target.value)} placeholder="选填，写你希望保留的语气或重点" style={{ flex: 1, minWidth: 0, padding: 8 }} />
         </label>
+        {review && <StoryReview report={review} />}
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 10, gap: 10, flexWrap: 'wrap' }}>
           <div style={{ fontSize: 12, color: 'var(--text-secondary, #666)' }}>
             当前上场：{selected.join('  /  ') || '未选模型'}
           </div>
           <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+            {review && <button className="btn btn-sm" disabled={starting} onClick={() => setReview(undefined)}>返回修改素材</button>}
             {runErr && <span style={{ fontSize: 12, color: '#b91c1c' }}>{runErr}</span>}
             <button
               type="button"
               className="btn btn-primary"
-              disabled={starting || Boolean(status?.running)}
+              disabled={starting || Boolean(status?.running) || review?.recommendation.grade === '补充原文'}
               onClick={() => void handleStartRun()}
               style={{ padding: '8px 18px', fontSize: 13, fontWeight: 600 }}
             >
-              {starting ? '正在核对素材…' : status?.running ? '赛马并发运行中…' : `开始并发赛马（${selected.length} 个模型）`}
+              {starting ? '正在处理素材…' : status?.running ? '赛马并发运行中…' : needsReview ? '审核素材创作价值'
+                : review?.recommendation.grade === '补充原文' ? '请先补全原文'
+                : review?.recommendation.grade === 'C' ? '了解短板，仍要比稿' : `确认开始赛马（${selected.length} 个模型）`}
             </button>
           </div>
         </div>
@@ -763,6 +744,9 @@ export default function ArenaPage({ onSendToChat, onOpenOutput, launchPayload, e
                 </span>
               )}
             </div>
+            {!status.running && status.candidates.some(c => c.delivery_status !== 'legacy') && (
+              <span role="status">{passed.length ? `审稿通过 ${passed.length} 篇` : '本轮零篇通过，暂停选稿。请查看编辑意见。'}</span>
+            )}
             {status.error && (
               <span style={{ fontSize: 12, color: '#b91c1c' }}>运行报错：{status.error}</span>
             )}
@@ -818,7 +802,9 @@ export default function ArenaPage({ onSendToChat, onOpenOutput, launchPayload, e
                   <button
                     type="button"
                     className="btn"
+                    disabled={starting}
                     onClick={() => {
+                      setReview(undefined);
                       setSourceText(status.source);
                       setFromIdea(false);
                       setSourceType(status.source_type || 'external');
@@ -846,7 +832,8 @@ export default function ArenaPage({ onSendToChat, onOpenOutput, launchPayload, e
             gap: 14,
             alignItems: 'stretch',
           }}>
-            {status.candidates.map((c) => renderCandidateCard(c))}
+            {passed.map(renderCandidateCard)}
+            {status.candidates.filter(c => c.delivery_status !== 'ready').map(renderCandidateCard)}
             {status.running && status.models
               .map((m, i) => ({ m, idx: i + 1 }))
               .filter(({ idx }) => !status.candidates.some((c) => c.index === idx))

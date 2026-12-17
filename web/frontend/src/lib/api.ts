@@ -512,6 +512,18 @@ export interface LinkReadResult {
   warnings?: string[];
   error?: string;
   cached?: boolean;
+  created?: number;
+  article_source?: string;
+  material_ready?: boolean;
+  review?: MaterialReview;
+  story_review?: boolean;
+}
+
+export function saveArticle(url: string, title: string, text: string): Promise<LinkReadResult> {
+  return request('/api/link/article', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url, title, text }),
+  });
 }
 
 export function readLink(
@@ -1709,6 +1721,8 @@ export interface ArenaModelOption {
 
 export interface ArenaConfigResp {
   story_editor?: boolean;
+  reviewed_candidates?: boolean;
+  story_review?: boolean;
   selected: string[];
   available: ArenaModelOption[];
   magpie_error?: string | null;
@@ -1733,6 +1747,9 @@ export interface ArenaCandidatePage {
 export type StorySource = 'own' | 'submission' | 'external' | 'fiction';
 
 export interface ArenaCandidate {
+  delivery_status: 'ready' | 'pending' | 'revise' | 'failed' | 'legacy';
+  revised?: boolean;
+  revision_error?: string;
   candidate_id: string;
   picked?: boolean;
   layout_review?: { summary: string; issues?: NonNullable<ArenaCandidate['review']>['issues'] };
@@ -1821,8 +1838,29 @@ export function saveStoryFeedback(dir_name: string, candidate: ArenaCandidate, k
   });
 }
 
+type ReviewLevel = 'strong' | 'medium' | 'weak' | 'not_applicable';
+interface ReviewRow { id: string; label: string; level: ReviewLevel; reason: string; evidence: string[] }
+export interface MaterialReview {
+  review_id: string;
+  model: string;
+  expires: number;
+  completeness: { reason: string; missing: string[] };
+  progression: { status: 'resolved' | 'open' | 'thin' | 'unclear'; cause: string; action: string; response: string; change: string; evidence: string[] };
+  story: ReviewRow[];
+  audience: ReviewRow[];
+  visual: { level: ReviewLevel; reason: string; scenes: { description: string; evidence: string[] }[] };
+  factual_support: { level: ReviewLevel; risk: string; unsupported_elements: string[] };
+  recommendation: { grade: string; label: string; reason: string; best: string; weakest: string; drop_reason: string; edit_advice: string };
+}
+
+export function reviewMaterial(input: { text: string; source_url: string; created?: number; models?: string[]; source_type?: StorySource; from_idea?: boolean }): Promise<MaterialReview> {
+  return request('/api/arena/review', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input),
+  });
+}
+
 export function runArena(text: string, models: string[], sourceUrl?: string,
-  options?: { source_type: StorySource; profile: string; note: string; from_idea: boolean; source_origin?: string }): Promise<{ ok: boolean; dir_name: string; models: string[] }> {
+  options?: { review_id?: string; source_type: StorySource; profile: string; note: string; from_idea: boolean; source_origin?: string }): Promise<{ ok: boolean; dir_name: string; models: string[] }> {
   return request('/api/arena/run', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },

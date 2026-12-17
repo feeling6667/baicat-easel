@@ -301,7 +301,7 @@ def cmd_ingest(a) -> int:
 
     if cls["branch"] == "url":
         url = cls["url"]
-        if re.search(r'(douyin\.com|youtube\.com|youtu\.be|mp\.weixin\.qq\.com|zhihu\.com|\.html?($|[?#]))', url, re.I):
+        if re.search(r'(reddit\.com|redd\.it|douyin\.com|youtube\.com|youtu\.be|mp\.weixin\.qq\.com|zhihu\.com|\.html?($|[?#]))', url, re.I):
             try:
                 body = _story_link(url)
             except (ValueError, OSError) as exc:
@@ -728,7 +728,10 @@ def _parse_editable_markdown(md_text: str) -> dict[int, dict]:
             parsed[cur_page]["visual_zh"] = "" if val in ("（无）", "(无)", "—", "-") else val
             mode = "visual_zh"
             continue
-        if mode == "dialogues" and line.strip():
+        if mode == "narration" and line.strip() and line.strip() != "---":
+            previous = parsed[cur_page]["narration"]
+            parsed[cur_page]["narration"] = (previous + "\n" + line.strip()).strip()
+        elif mode == "dialogues" and line.strip():
             d = _parse_dlg_line(line)
             if d:
                 parsed[cur_page]["dialogues"].append(d)
@@ -765,8 +768,9 @@ def _sync_editable_script(out_dir: Path) -> bool:
             if pno not in parsed:
                 continue
             ed = parsed[pno]
+            rendered = pg.get("narration") or " / ".join(pg.get("lines") or [])
             if (ed["title"] and ed["title"] != pg.get("title", "")) or \
-               (ed["narration"] != pg.get("narration", "")) or \
+               (ed["narration"] != rendered) or \
                (ed["dialogues"] != (pg.get("dialogues") or [])) or \
                (ed["visual_zh"] and ed["visual_zh"] != pg.get("visual_zh", "")):
                 diff = True
@@ -779,15 +783,16 @@ def _sync_editable_script(out_dir: Path) -> bool:
                 ed = parsed[pno]
                 if ed["title"]:
                     pg["title"] = ed["title"]
-                if ed['narration'] and pg.get('narration') and ed['narration'] != pg['narration']:
-                    edits.append((pg['narration'], ed['narration']))
-                pg["narration"] = ed["narration"]
+                rendered = pg.get('narration') or ' / '.join(pg.get('lines') or [])
+                if ed['narration'] != rendered:
+                    if rendered and ed['narration']:
+                        edits.append((rendered, ed['narration']))
+                    pg['narration'] = ed['narration']
+                    pg['lines'] = []
                 pg["dialogues"] = ed["dialogues"]
                 if ed["visual_zh"] and ed["visual_zh"] != pg.get('visual_zh'):
                     pg["visual_zh"] = ed["visual_zh"]
                     pg['visual_en'] = ''
-                if pg.get("kind") == "cover" and ed["narration"]:
-                    pg["lines"] = [ed["narration"].rstrip("。")]
             changed_from = cand
             break
 
@@ -819,8 +824,7 @@ def _sync_editable_script(out_dir: Path) -> bool:
                     wpg["dialogues"] = pg["dialogues"]
                     wpg["visual_zh"] = pg["visual_zh"]
                     wpg["visual_en"] = pg.get("visual_en", "")
-                    if pg.get("kind") == "cover":
-                        wpg["lines"] = pg.get("lines", [])
+                    wpg["lines"] = pg.get("lines", [])
                 _dump_json(work_sb, wdata)
         except Exception:
             pass

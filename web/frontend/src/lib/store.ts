@@ -1,4 +1,4 @@
-import type { UploadedFile, ChatQuestion, IdeaStats } from './api';
+import type { UploadedFile, ChatQuestion, IdeaStats, TopicRef } from './api';
 
 export interface BreakdownMeta {
   title?: string;
@@ -24,6 +24,7 @@ export interface ChatMessage {
 }
 
 export interface ChatSession {
+  material?: TopicRef;
   id: string;
   title: string;
   messages: ChatMessage[];
@@ -153,7 +154,7 @@ export function loadSessions(): ChatSession[] {
 function prune(sessions: ChatSession[]): ChatSession[] {
   let keptEmpty = false;
   const pruned = sessions.filter((s) => {
-    if (s.messages.length > 0) return true;
+    if (s.messages.length > 0 || s.material) return true;
     if (keptEmpty) return false;
     keptEmpty = true;
     return true;

@@ -11,15 +11,14 @@ import TrendsPage from './components/TrendsPage';
 import CalendarPage from './components/CalendarPage';
 import IdeasPage from './components/IdeasPage';
 import ArenaPage from './components/ArenaPage';
-import type { ArenaLaunchPayload } from './components/ArenaPage';
 import PublishPage from './components/PublishingPage';
 import DouyinPage from './components/DouyinPage';
 import OverseasPage from './components/OverseasPage';
 import SubNav from './components/SubNav';
 import OnboardingWizard from './components/OnboardingWizard';
 import SettingsPanel from './components/SettingsPanel';
-import { fetchStatus, fetchPersonas, streamChat, fetchLastTurn, stopChat, fetchModels, warmChat, readLink } from './lib/api';
-import type { PersonaItem, UploadedFile, ChatQuestion, TopicRef, LinkReadResult } from './lib/api';
+import { fetchStatus, fetchPersonas, streamChat, fetchLastTurn, stopChat, fetchModels, warmChat } from './lib/api';
+import type { PersonaItem, UploadedFile, ChatQuestion, TopicRef } from './lib/api';
 import { availablePersona, parsePersonas } from './lib/personas';
 import { questionStatus } from './lib/api';
 import { deleteSession as deleteRemoteSession } from './lib/api';
@@ -37,40 +36,6 @@ import type { ChatSession, ChatMessage, StreamState, ThinkStep, BreakdownMeta } 
 import { stepLines } from './components/ThinkProgress';
 
 const ONBOARDING_SEEN_KEY = 'easel_onboarding_seen';
-
-/** 拼「做内容」的提示词：带上选题元信息 + 从链接读到的原文，直接进新版 baicatcha 多模型并发比稿流水线。 */
-function buildTopicPrompt(topic: TopicRef, link: LinkReadResult | null): string {
-  const title = (topic.title || '').trim();
-  const note = (topic.note || '').trim();
-  const meta = [
-    `请使用 baicatcha 技能，围绕下面这条素材做抖音彩铅图文故事（多模型并发比稿）：`,
-    `【素材/标题】${title || '未命名'}`,
-    topic.url ? `原内容链接：${topic.url}` : '',
-    topic.source ? `来源：${topic.source}` : '',
-    note ? `我的备注：${note.slice(0, 800)}` : '',
-  ].filter(Boolean).join('\n');
-
-  let body = '';
-  const text = (link?.text || '').trim();
-  const needsBody = link?.kind === 'douyin' || link?.kind === 'youtube';
-  if (link?.ok && text && !link.incomplete && (!needsBody || link.transcript || link.page_texts?.length)) {
-    const label = link.page_texts?.length ? '图文逐页识别稿，需核对错字' : link.transcript
-      ? `口播文案（自动转写，可能有同音错字：${link.title || title}）`
-      : `原文内容（自动抓取：${link.title || title}）`;
-    body = `\n\n【已从链接读取到的${label}】\n${text}\n【文案结束】`;
-  } else if (topic.url) {
-    const why = link?.error ? `：${link.error}` : '';
-    body = `\n\n（没能自动读到链接里的内容${why}。若上面【素材/标题】本身已含完整故事正文可直接用；若只剩一句空标题且无正文，直接提醒我补正文或换素材，不要凭空脑补编造剧情。）`;
-  }
-
-  const ask = [
-    '',
-    '使用项目内 baicatcha 最新流程，先检查原文是否足够讲述一件事。只有标题、简介或图片缺页就提示我补充。把完整原始正文单独交给 ingest，链接和备注分开处理。',
-    '使用 arena.py run 和当前画像及已选模型。只采用有素材依据的写法，允许局部借鉴、融合或全跳过。先给我完整候选稿、所用依据、新增内容和编辑意见。',
-    '等我采纳后用对应候选 ID 分镜和写配文。先交可编辑稿，等我要求再生图。',
-  ].join('\n');
-  return meta + body + ask;
-}
 
 function onboardingSeen(): boolean {
   const current = localStorage.getItem(ONBOARDING_SEEN_KEY);
@@ -114,7 +79,6 @@ export default function App() {
   // 真实来源在后端 .env（EASEL_AGENT_MODEL），这里只是镜像；挂载时同步一次。
   const [model, setModel] = useState('');
   const [breakdownMode, setBreakdownMode] = useState(false);
-  const [arenaLaunch, setArenaLaunch] = useState<ArenaLaunchPayload | null>(null);
   const warmInFlight = useRef(new Map<string, Promise<void>>());
   const warmedSessions = useRef(new Set<string>());
 
@@ -770,6 +734,15 @@ export default function App() {
     agentText?: string,
     breakdownMeta?: BreakdownMeta,
   ) => {
+    if (!agentText && !attachments?.length && /^https?:\/\/[^\s]+$/i.test(displayText)) {
+      setSessions(prev => {
+        const next = prev.map(s => s.id === sessionId
+          ? { ...s, material: { title: '链接原文', url: displayText } } : s);
+        saveSessions(next);
+        return next;
+      });
+      return;
+    }
     sendUserAndStream(sessionId, displayText, attachments, agentText, undefined, breakdownMeta);
   }, [sendUserAndStream]);
 
@@ -784,30 +757,21 @@ export default function App() {
     sendUserAndStream(sessionId, displayText, attachments, legacyAgentText, userIndex);
   }, [sendUserAndStream]);
 
-  // 选题「做内容」：先按链接把原文/口播读出来，再带着文案新开会话发给模型。
-  // 没有链接（或读失败）时退回只给标题，但会明确告诉模型「没读到原文」。
-  // 三个入口（仪表盘 / 热点 / 灵感）手里只有标题，传的是字符串；选题卡片那边传的是
-  // 完整 TopicRef（带链接、备注）。以前签名只收 TopicRef，字符串进来后 title 取不到，
-  // 提示词就成了「围绕选题「未命名」做内容」。这里统一收下两种形态。
-  const handleUseTopic = useCallback(async (input: TopicRef | string) => {
-    const topic: TopicRef = typeof input === 'string' ? { title: input } : input;
-    const url = (topic.url || '').trim();
-    let link: LinkReadResult | null = null;
-    if (/^https?:\/\//i.test(url)) {
-      // 这里原来还会调 setTopicPrep 显示「正在读链接」横幅，但那套界面已经删了，
-      // 函数跟着没了，留着就是运行到这一句直接 ReferenceError。
-      try {
-        link = await readLink(url);
-      } catch (e) {
-        link = { ok: false, url, error: e instanceof Error ? e.message : '读取链接失败' };
-      }
-    }
-    const prompt = buildTopicPrompt(topic, link);
+  const handleUseTopic = useCallback((input: TopicRef | string) => {
+    const topic = typeof input === 'string' ? { title: input } : input;
     const ns = createSession(selectedPersona || undefined);
-    setSessions((prev) => { const u = [ns, ...prev]; saveSessions(u); return u; });
+    ns.title = topic.title.slice(0, 48);
+    if (topic.url) ns.material = topic;
+    setSessions(prev => {
+      const next = [ns, ...prev];
+      saveSessions(next);
+      return next;
+    });
     setActiveSessionId(ns.id);
     setCurrentPage('chat');
-    sendUserAndStream(ns.id, prompt);
+    if (!topic.url) {
+      sendUserAndStream(ns.id, '这个选题缺少原文链接，请提醒我提供全文或链接。用 baicatcha 先审核九项故事性与七项观众心理，等我确认后再创作。标题和备注仅供参考。选题资料 ' + JSON.stringify(topic));
+    }
   }, [selectedPersona, sendUserAndStream]);
 
   const handleStopStream = useCallback((sessionId: string) => {
@@ -1043,9 +1007,7 @@ export default function App() {
       case 'arena':
         return (
           <ArenaPage
-            launchPayload={arenaLaunch}
             profile={selectedPersona || '图文故事'}
-            onLaunchConsumed={() => setArenaLaunch(null)}
             onSendToChat={(prompt) => {
               const ns = createSession(selectedPersona || undefined);
               setSessions((prev) => { const u = [ns, ...prev]; saveSessions(u); return u; });
@@ -1058,13 +1020,7 @@ export default function App() {
         );
       case 'ideas':
         return (
-          <IdeasPage
-            onUseTopic={handleUseTopic}
-            onLaunchArena={(payload) => {
-              setArenaLaunch(payload);
-              setCurrentPage('arena');
-            }}
-          />
+          <IdeasPage onUseTopic={handleUseTopic} />
         );
       case 'calendar':
         return <CalendarPage onOpenArtifact={openArtifact} />;

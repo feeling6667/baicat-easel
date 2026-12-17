@@ -32,7 +32,12 @@ try:
 except Exception:
     pass
 
-ROOT = Path(__file__).resolve().parents[3]
+if __package__:
+    from . import link_reader
+    from .output_paths import PROJECT_ROOT as ROOT
+else:
+    import link_reader
+    from output_paths import PROJECT_ROOT as ROOT
 ENV_FILE = ROOT / ".env"
 OUT_DIR = ROOT / "outputs" / "_monid"
 IDEAS_FILE = ROOT / "outputs" / "_ideas.json"
@@ -150,7 +155,7 @@ def push_ideas(items: list[dict], source: str) -> int:
         ideas.append(
             {
                 "id": uuid.uuid4().hex[:12],
-                "title": title[:80],
+                "title": title,
                 "note": " · ".join(parts + [url]),
                 "source": source,
                 "status": "pending",
@@ -168,7 +173,24 @@ def push_ideas(items: list[dict], source: str) -> int:
     return added
 
 
+def cache_reddit_posts(items: list[dict]) -> None:
+    for item in items:
+        url = item.get("url") or ""
+        body = (item.get("text") or "").strip()
+        if not link_reader._reddit_id(url) or not body or len(body) >= 1000 or body.endswith(("…", "...")):
+            continue
+        if body in {"[removed]", "[deleted]", item.get("title")} or link_reader._load_cache(url, False):
+            continue
+        try:
+            link_reader._save_cache(url, {"ok": True, "kind": "article", "article_source": "monid",
+                              "url": url, "title": item.get("title"), "text": body, "chars": len(body)})
+        except OSError as exc:
+            print(f"正文缓存写入失败：{type(exc).__name__}", file=sys.stderr)
+
+
 def _emit(kind: str, key: str, source: str, items: list[dict], raw: dict, args: argparse.Namespace) -> None:
+    if kind in {"reddit_sub", "reddit_search"}:
+        cache_reddit_posts(items)
     p = save_out(kind, key, items, raw)
     print(f"落盘：{p}", file=sys.stderr)
     if getattr(args, "push", False):
@@ -297,7 +319,7 @@ def main() -> int:
     def add_common(sp, push=True):
         sp.add_argument("--json", action="store_true")
         if push:
-            sp.add_argument("--push", action="store_true", help="写入 outputs/_ideas.json 选题库")
+            sp.add_argument("--push", action="store_true", help="按链接去重写入选题库，保留抓取顺序")
 
     sp = sub.add_parser("reddit-sub", help="抓 Reddit 子版块帖子")
     sp.add_argument("--name", required=True)

@@ -1,13 +1,10 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { fetchIdeas, createIdea, updateIdea, deleteIdea, createSchedule } from '../lib/api';
 import type { Idea, IdeaInput, IdeaStats, TopicRef } from '../lib/api';
-import { IconIdea, IconEdit, IconTrash, IconChat, IconCalendar, IconChevron, IconArena } from './icons';
-import type { ArenaLaunchPayload } from './ArenaPage';
-
+import { IconIdea, IconEdit, IconTrash, IconChat, IconCalendar, IconChevron } from './icons';
 interface IdeasPageProps {
   // 这里只有一个标题，传字符串；上一层同时收字符串和完整选题（带链接）。
   onUseTopic: (topic: TopicRef | string) => void;
-  onLaunchArena: (payload: ArenaLaunchPayload) => void;
 }
 
 const COLUMNS: { key: string; label: string; color: string }[] = [
@@ -157,7 +154,7 @@ function ClampText({ text, lines, open, onToggle, className = '', href, linkIcon
   );
 }
 
-export default function IdeasPage({ onUseTopic, onLaunchArena }: IdeasPageProps) {
+export default function IdeasPage({ onUseTopic }: IdeasPageProps) {
   const [ideas, setIdeas] = useState<Idea[]>([]);
   const [form, setForm] = useState<IdeaInput | null>(null);
   const [editId, setEditId] = useState<string | null>(null);
@@ -215,16 +212,12 @@ export default function IdeasPage({ onUseTopic, onLaunchArena }: IdeasPageProps)
     showToast('已加入日历（今天）');
   };
 
-  const launchArena = (it: Idea) => {
-    onLaunchArena({ nonce: Date.now(), text: it.title, note: it.note, url: ideaUrl(it) || undefined });
-  };
-
   return (
     <div className="page-scroll ideas-page">
       <div className="page-head">
         <div>
           <h1 className="page-title"><IconIdea size={21} /> 选题库</h1>
-          <p className="page-subtitle">攒住每一个灵感——选中好素材直接「并发赛马」多模型比稿，挑完一键进生图。</p>
+          <p className="page-subtitle">在对话中查看原文，审核后再决定是否创作。</p>
         </div>
         <button className="btn btn-sm btn-primary" onClick={openNew}>+ 新建选题</button>
       </div>
@@ -268,8 +261,7 @@ export default function IdeasPage({ onUseTopic, onLaunchArena }: IdeasPageProps)
                     )}
                     {line && <div className="idea-stats">{line}</div>}
                     <div className="idea-foot">
-                      <button className="idea-act" onClick={() => launchArena(it)} style={{ fontWeight: 600, color: 'var(--accent, #2563eb)' }}><IconArena size={13} /> 并发赛马</button>
-                      <button className="idea-act" onClick={() => onUseTopic({ title: it.title, url: url || undefined, note: it.note, source: it.source })}><IconChat size={13} /> 对话做</button>
+                      <button className="idea-act" onClick={() => onUseTopic({ title: it.title, url: url || undefined, note: it.note, source: it.source })}><IconChat size={13} /> 查看与审核</button>
                       <button className="idea-act" onClick={() => schedule(it)}><IconCalendar size={13} /> 排期</button>
                       <button className="idea-act next" onClick={() => advance(it)} title="推进状态">
                         {COLUMNS.find((c) => c.key === NEXT[it.status])?.label} <IconChevron size={12} />

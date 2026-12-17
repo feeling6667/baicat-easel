@@ -38,7 +38,7 @@ function nodes(tree) {
   return [tree, ...nodes(tree.props?.children)];
 }
 
-test('热点操作保留完整标题，并分别触发收藏与内容创作', async () => {
+test('热点操作保留完整标题，并分别触发收藏与原文审核', async () => {
   const app = setup();
   const all = nodes(app.tree);
   const link = all.find(node => node.props?.className === 'trend-title');
@@ -47,7 +47,7 @@ test('热点操作保留完整标题，并分别触发收藏与内容创作', as
   assert.equal(link.props.title, title);
   assert.equal(link.props.href, item.url);
   assert.equal(save.props['aria-label'], `收藏选题：${title}`);
-  assert.equal(use.props['aria-label'], `做成内容：${title}`);
+  assert.equal(use.props['aria-label'], `查看与审核原文：${title}`);
   assert.equal(use.props.children.type, 'chat');
   use.props.onClick();
   await save.props.onClick();
